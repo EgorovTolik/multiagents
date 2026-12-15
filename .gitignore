@@ -1,0 +1,27 @@
+node_modules/
+dist/
+contexts/
+training/
+previews/
+archives/
+shared/
+flow-ai/
+flow-mistakes/
+docs/
+todo-work/
+.pi/
+*.log
+.DS_Store
+
+# Тестовые скрипты
+ma-*.mjs
+server/ws-*.mjs
+
+# Рантайм агентов
+agents/sessions/
+agents/auth.json
+agents/models-store.json
+
+# Конфиг сервера (URL провайдеров и ключи доступа) — локальный файл,
+# в git не коммитить. Шаблон: config.example.json
+/config.json

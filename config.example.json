@@ -1,0 +1,25 @@
+{
+  "model": "eac-basalt/Inkling 2 Mini",
+  "port": 3000,
+  "providers": {
+    "eac-mac-ai": {
+      "url": "http://localhost:44221",
+      "apiKey": "REPLACE_ME"
+    },
+    "eac-home-ai": {
+      "url": "http://YOUR_HOST:44221",
+      "apiKey": "REPLACE_ME"
+    },
+    "eac-work-ai": {
+      "url": "http://YOUR_HOST:44222",
+      "apiKey": "REPLACE_ME"
+    },
+    "eac-basalt": {
+      "url": "http://YOUR_HOST:37001",
+      "apiKey": "REPLACE_ME"
+    }
+  },
+  "recoveryMode": "router_agent",
+  "maxRecoveries": 40,
+  "stallTimeoutMs": 500000
+}
