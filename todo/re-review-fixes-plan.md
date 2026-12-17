@@ -40,12 +40,14 @@ server tsc 0 · vitest 391/391 · eslint 0/0 · план-менеджер 78/78 
 
 **Итог (✅):** `parseHexMappedIPv4` декодирует `::ffff:X:X` (любой регистр, скобки опц.) в dotted-quad → общие v4-range-checks (`blockedIPv4Range`); DNS-логика — `some(blocked ∧ ¬loopback)` вместо `every(blocked)`. Тесты +10: server vitest **401/401**, tsc 0, plan-manager 78/78. Старые тесты не правились (D2 их не ломает).
 
-### WP-R1b · Auth: DNS-rebinding 🟠
+### WP-R1b · Auth: DNS-rebinding ✅
 `server/src/auth.ts`, `server/src/index.ts`, `server/src/bind-host.ts`(или где конфиг)
 - `auth.allowedOrigins` (D3): непустой список → origin только из него; bootstrap: токен выдавать только если Host ∈ allowlist (или allowlist пуст + remote loopback, как сейчас)
 - Санитизировать origin в reason-line WS-upgrade reject (rerun #26 — CRLF уже режет Node, но интерполяция user-строки в HTTP-status-line → чистить/обрезать)
 - Документировать exposure токена в `?token=*** (rerun #35 / N9) — раздел безопасности README + комментарий в api.ts
 - Зона: `server/src/auth.ts`, `server/src/index.ts`, `server/tests/ws-auth.test.ts` (+ новый auth-allowlist тест), README (безопасность)
+
+**Итог (✅):** `resolveAllowedOrigins(config, env)` — источники по приоритету: `auth.allowedOrigins` → корневой `allowedOrigins` → env `MULTIAGENTS_ALLOWED_ORIGINS` (comma-separated, fallback; образцом служил LOG_LEVEL); нормализация через `URL.origin`, дедуп, non-http(s)/битые entry пропускаются. Пустой список = прежняя loopback-эвристика (`isAllowedOrigin` не тронута — регрессия ws-auth.test.ts зелёная). Непустой: WS-upgrade и REST-middleware — origin строго из allowlist (Host-эвристика отключена именно ради rebinding-пары origin==http(s)://Host); bootstrap — токен только если Host или Origin ∈ allowlist (Host покрывает rebinding без Origin-заголовка: адресная строка/нативный GET; Origin — vite-proxy changeOrigin), иначе 403 без токена; origin-less запросы (curl) — прежняя логика, прикрывается токеном. `sanitizeReasonPart`: C0/DEL-фильтр + обрезка 64 симв., reason строится уже с чистым origin'ом. README: новый раздел «Безопасность» (режимы auth, allowedOrigins+env, exposure токена в `?token=*** рекомендации для non-loopback bind). Новый `tests/auth-allowlist.test.ts` — 16 тестов (resolveAllowedOrigins×5, isOriginInAllowlist×1, evaluateWsUpgrade×4, санитизация×2, интеграция middleware/bootstrap×4 — включая rebinding-сценарий с подделанным Host через raw http.request). Гейты: server tsc 0, vitest 428/428 (база 401 + R1b 16 + параллельный R1d 11), eslint src/ 0/0. Комментарий про ?token= в web/api.ts отложен в R2c (вне зоны R1b).
 
 ### WP-R1c · plan-manager: removeStep boolean + _diskSnapshot ✅
 `components/plan-manager/src/plan.js`, `planstep.js`, `plan-manager.d.ts`
@@ -54,12 +56,13 @@ server tsc 0 · vitest 391/391 · eslint 0/0 · план-менеджер 78/78 
 - Итог: тесты `tests/r1c.test.js` — 9 новых (embedded-удаление true на всех уровнях рекурсии + файл подплана обновлён; STEP_NOT_FOUND для отсутствующего шага сохраняется; error-masking: IO/save-ошибка внутри embedded и на корне пробрасывается; load/loadPlanByFile после save — тот же объект без re-read/warn; страховка: внешнее изменение файла по-прежнему выбрасывает кэш). Гейты: компонент **87/87** (78+9), сервер vitest **401/401**, server tsc --noEmit = 0
 - Зона: `components/plan-manager/**`, новый `tests/r1c.test.js`
 
-### WP-R1d · skills-injector: toolError вместо throw 🟠
+### WP-R1d · skills-injector: toolError вместо throw 🟠 — ✅ ЗАВЕРШЁН
 `server/src/skills-injector.ts`
-- `use_skill` execute: try/catch вокруг `skillRegistry.get(params.skillId)` → `toolError("Навык не найден: …")`
-- Аудит других мест с LLM-строками → `registry.get/delete` (skills-injector:32/41 — id из каталога, низкий риск; api-роутеры уже в try/catch) — при необходимости единый небросающий wrapper
-- Тест: malformed skillId (`"../x"`, `"A B"`, путь) → isError-ответ, не rejection
-- Зона: `server/src/skills-injector.ts`, тесты
+- `use_skill` execute: try/catch вокруг `skillRegistry.get(params.skillId)` → `toolError("Навык не найден: …")` — **готово** (id обрезан до 64 символов, internals не leaking)
+- Аудит: добавлен `getSkillSafe()` — небросающий доступ для путей `inject()`/`:32/:41` (id из сохранённого состояния контекста: legacy до WP-A и apply_skills из WS без валидации — defensively пропускаем битый id, инъекция не роняет сборку промпта); `tools/**` проверен — там `store.get(ctxId)` берёт id из раннера, не от ЛЛМ-строки, не требует правок; api-роутеры уже в try/catch
+- Тесты: `server/tests/skills-injector.test.ts` — 11 тестов (malformed: `../secret`, `../../outside`, traversal, `A B`, путь → isError «не найден», execute не reject'ится; валидный id — как раньше)
+- Гейты: server tsc 0, skills-injector.test 11/11
+- Примечание: субагент упал на транспорте после выполнения работы — остаток (план+сводка) закрыт оркестратором
 
 ---
 

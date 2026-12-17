@@ -1,6 +1,6 @@
 import { Type } from "typebox";
 import { defineTool } from "@earendil-works/pi-coding-agent";
-import { SkillRegistry } from "./skill-registry";
+import { SkillRegistry, type SkillDef } from "./skill-registry";
 import { ContextStore, type ContextMeta, type Message } from "./context-store";
 import { AgentRegistry } from "./registry";
 // WP-F/M6: единые ok/err-хелперы инструментов планирования (toolError ставит isError).
@@ -23,13 +23,30 @@ export class SkillInjector {
   ) {}
 
   /**
+   * WP-R1d: небросающий доступ к реестру навыков.
+   * registry.get бросает invalidSkillIdError на невалидном id (WP-A containment).
+   * Здесь id приходит НЕ от ЛЛМ-тула, а из сохранённого состояния контекста
+   * (ctx.skills / deliveredSkills): их клали apply_skills из WS-сообщения
+   * (без валидации) и легаси-данные до WP-A — defensively пропускаем битый id,
+   * чтобы инъекция не роняла сборку промпта.
+   */
+  private getSkillSafe(id: string): SkillDef | undefined {
+    try {
+      return this.skillRegistry.get(id);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
    * Инжектирует навыки, применённые к контексту, но ещё не переданные агенту.
    * Возвращает изменённый текст промпта с добавленными навыками.
    */
   inject(ctx: ContextMeta, agentId: string, text: string): { text: string; changed: boolean } {
     const delivered = ctx.deliveredSkills?.[agentId] ?? [];
+    // getSkillSafe: id из сохранённого состояния могут быть malformed (см. хелпер)
     const pendingSkills = (ctx.skills ?? []).filter(
-      (id) => !delivered.includes(id) && this.skillRegistry.get(id),
+      (id) => !delivered.includes(id) && this.getSkillSafe(id),
     );
 
     if (pendingSkills.length === 0) {
@@ -38,7 +55,7 @@ export class SkillInjector {
 
     const blocks = pendingSkills
       .map((id) => {
-        const sk = this.skillRegistry.get(id)!;
+        const sk = this.getSkillSafe(id)!;
         return `### ${sk.name}\n\n${sk.body.trim()}`;
       })
       .join("\n\n---\n\n");
@@ -95,8 +112,16 @@ export class SkillInjector {
         skillId: Type.String({ description: "ID навыка из list_skills" }),
       }),
       execute: async (_id, params: { skillId: string }) => {
-        const sk = this.skillRegistry.get(params.skillId);
-        if (!sk) return toolError(`Навык не найден: ${params.skillId}. Посмотри доступные через list_skills.`);
+        // WP-R1d: skillId — строка от ЛЛМ; registry.get бросает invalidSkillIdError
+        // на malformed id ("../x", "A B", путь). В tool-пути rejection недопустим —
+        // отдаём вежливый isError с «не найден»-семантикой, без internals/стека.
+        let sk: SkillDef | undefined;
+        try {
+          sk = this.skillRegistry.get(params.skillId);
+        } catch {
+          sk = undefined;
+        }
+        if (!sk) return toolError(`Навык не найден: ${String(params.skillId).slice(0, 64)}. Посмотри доступные через list_skills.`);
         if (!sk.autoApply) {
           return toolError(
             `Навык «${sk.name}» не разрешает самоприменение агентом (автоприменение выключено). Попроси пользователя подключить его к чату вручную.`,
