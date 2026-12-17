@@ -40,7 +40,7 @@ jobs:
         run: npm ci
       # Паритет с web-job и root `npm run lint` (#18): server тоже линтуется в CI.
       # Scope-решение (#19-R1): линтуется ТОЛЬКО src/ (см. scripts.lint в
-      # server/package.json). tests/ осознанно вне scope: там 13 error / ~170
+      # server/package.json). tests/ осознанно вне scope: там 15 error / ~171
       # warnings (в основном no-explicit-any в мок-данных) — тащить их в CI-гейт
       # ради тестовых файлов нецелесообразно; чистка tests/ — отдельный долг.
       - name: Lint

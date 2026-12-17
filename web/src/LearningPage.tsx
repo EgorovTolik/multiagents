@@ -652,7 +652,7 @@ export default function LearningPage({ api, notify, onBack }: Props) {
               onSend={(text, files) => {
                 // QA-fixes#1/#3: 📎 был noop, а files слались в старом UI-формате —
                 // тот же путь, что и в главном чате (wire-контракт {filename, content}).
-                // #6/R11: результат (false = дроп из outbox) пробрасывается в useChatSend.
+                // iter4 #4/W1: SendResult пробрасывается в useChatSend (evictedOlder ≠ lost).
                 return api.send({ type: "message", ctxId: contextMeta.id, text, files: toWsFiles(files) });
               }}
               onApplySkills={() => {}}

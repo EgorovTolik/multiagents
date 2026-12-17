@@ -392,7 +392,7 @@ export default function App() {
             onAddFiles={addFiles}
             onSend={(text, files) => {
               // QA-fixes#1: UI AttachedFile → ws-контракт {filename, content} (ws-validation.ts).
-              // #6/R11: результат (false = дроп из outbox) пробрасывается в useChatSend.
+              // iter4 #4/W1: SendResult пробрасывается в useChatSend (evictedOlder ≠ lost).
               return api.send({ type: "message", ctxId: activeCtx.id, text, files: toWsFiles(files) });
             }}
             onApplySkills={applySkills}

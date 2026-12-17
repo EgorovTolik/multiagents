@@ -1,5 +1,5 @@
 import { useCallback } from "react";
-import type { ClientApi, Message, SkillInfo } from "../api";
+import type { ClientApi, Message, SendResult, SkillInfo } from "../api";
 import { ChatHeader } from "./ChatHeader";
 import { InputArea, type AttachedFile } from "./InputArea";
 import { ChatSurface, useChatSend } from "./ChatCore";
@@ -21,8 +21,11 @@ export interface FlowManagerChatProps {
   attachedFiles: AttachedFile[];
   setAttachedFiles: React.Dispatch<React.SetStateAction<AttachedFile[]>>;
   onAddFiles: (files: FileList | File[]) => void;
-  /** Отправка сообщения; false — дроп из outbox (#6/R11, см. useChatSend). */
-  onSend: (text: string, files?: AttachedFile[]) => boolean | void;
+  /**
+   * Отправка сообщения; результат SendResult (iter4 #4/W1) либо void —
+   * асинхронные потребители обрабатывают исход сами (см. useChatSend).
+   */
+  onSend: (text: string, files?: AttachedFile[]) => SendResult | void;
   onApplySkills: (ids: string[]) => void;
   onAbort: () => void;
   /** Тост-канал (WP-R2e/L6): «Скопировано» в строках + тост offline-очереди. */

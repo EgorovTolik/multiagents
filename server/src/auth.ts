@@ -178,6 +178,10 @@ export function resolveAllowedOrigins(
   // секция auth.* перекрывает корневую (даже если пуста/битая — она «задана»).
   const nested = (config.auth as { allowedOrigins?: unknown } | undefined)?.allowedOrigins;
   const sources: Array<{ name: string; parts: string[] }> = [];
+  // iter4 #14: проверка именно `!== undefined`, поэтому `auth.allowedOrigins: null`
+  // (или любое не-undefined значение секции) трактуется как «источник ЗАДАН, но битый»
+  // (0 записей) → env-fallback возможен, итог 0 → fail-closed strictLoopback; корневой
+  // `allowedOrigins` при этом НЕ participates (секция auth.* перекрывает его).
   if (nested !== undefined) {
     sources.push({ name: "auth.allowedOrigins", parts: collectOriginEntries(nested) });
   } else if (config.allowedOrigins !== undefined) {
@@ -223,7 +227,12 @@ export function resolveAllowedOrigins(
 
 // ─── Origin-allowlist ────────────────────────────────────────────────────────
 
+// iter4 #13: этот набор УЖЕ является SSRF-политикой strict-режима: только каноничные
+// loopback-имена (localhost / 127.0.0.1 / ::1). http://127.0.0.2:8080 в strict-mode
+// отвергается (normalizeHostname не матчит 127.0.0.2) — принято как осознанное сужение:
+// loopback-политика auth строже, чем SSRF-guard провайдеров (там разрешён весь 127/8).
 const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "::1"]);
+
 
 function normalizeHostname(h: string): string {
   return h.toLowerCase().replace(/^\[|\]$/g, "");

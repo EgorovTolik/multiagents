@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 const TIP_W = 288; // w-72
@@ -19,9 +19,16 @@ const MARGIN = 8;
  * «?», а не input поля (браузерный финальный тест, находка 2в). span не
  * labelable → label активирует настоящий контрол; доступность сохранена
  * (role/tabindex + Enter/Space).
+ *
+ * #19 aria-ownership: портал рендерится из ТОГО ЖЕ компонента, поэтому id
+ * через useId копеечно связуем: aria-controls на кнопке + id/role="tooltip"
+ * на подсказке. aria-haspopup="dialog" убран: это не диалог и не popup-элемент
+ * с модальностью — паттерн «button aria-expanded + aria-controls → tooltip»
+ * полностью описывает поведение; haspopup только обещал бы больше.
  */
 export function HelpTip({ text }: { text: string }) {
   const [open, setOpen] = useState(false);
+  const tipId = useId();
   const btnRef = useRef<HTMLSpanElement>(null);
   const tipRef = useRef<HTMLSpanElement>(null);
   const [pos, setPos] = useState<{
@@ -74,7 +81,7 @@ export function HelpTip({ text }: { text: string }) {
         tabIndex={0}
         aria-label="Подсказка"
         aria-expanded={open}
-        aria-haspopup="dialog"
+        aria-controls={open && pos ? tipId : undefined}
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -96,6 +103,8 @@ export function HelpTip({ text }: { text: string }) {
         createPortal(
           <span
             ref={tipRef}
+            id={tipId}
+            role="tooltip"
             style={{
               position: "fixed",
               left: pos.x,

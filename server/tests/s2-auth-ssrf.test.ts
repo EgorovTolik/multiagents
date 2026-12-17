@@ -8,7 +8,11 @@
  * - #1/#2/R4/D-S2: resolveAllowedOrigins матрица источников (битый/[]/env/валидный)
  *   + строгий loopback-only режим у consumers (evaluateWsUpgrade / middleware / bootstrap);
  * - R5: express.json после auth — unauthenticated POST не парсится (401 раньше лимита);
- * - R6: reason-строки без плейсхолдеров; #32 — санитизация origin в WS reason-line.
+ * - R6: reason-строки без плейсхолдеров; #32 — санитизация origin в WS reason-line;
+ * - iter4 #1: одногрупповой ::ffff:<tail> > 0xff — fail-closed (live fail-open закрыт,
+ *   проверено НА УРОВНЕ validateProviderUrl, не только isBlockedIp);
+ * - iter4 A/S1: политика ::/96 — v6-литералы с «::»-префиксом (кроме ::1) блокируются;
+ * - iter4 #14: auth.allowedOrigins: null — «задан но битый» → strictLoopback.
  */
 import { describe, it, expect, vi, afterEach } from "vitest";
 import http from "node:http";
@@ -122,6 +126,72 @@ describe("validateProviderUrl — live-формы зондов + регресс�
   });
 });
 
+// ─── iter4 #1: live fail-open [::ffff:X] с tail > 0xff (уровень URL!) ───────
+
+describe("iter4 #1 — decodeMappedIPv4 tail > 0xff (fail-closed на уровне validateProviderUrl)", () => {
+  // До фикса: «0.0.0.<43518>» = невалидный октет → isLoopbackIp/isBlockedIp оба
+  // падали в «прочие v6» → ALLOWED. Direct isBlockedIp подстраховкой спасал лишь
+  // на прямом вызове — URL-путь её обходил; закрыто suspicious-декодом + defense-in-depth.
+  it("http://[::ffff:a9fe]/v1/models → BLOCKED (был ok:true, live fail-open)", async () => {
+    const v = await validateProviderUrl("http://[::ffff:a9fe]/v1/models", { timeoutMs: 300 });
+    expect(v.ok).toBe(false);
+    expect(v.reason).toContain("SSRF");
+  });
+
+  it("http://[::ffff:ffff]/ и http://[::ffff:100]/ → BLOCKED", async () => {
+    for (const url of ["http://[::ffff:ffff]/", "http://[::ffff:100]/"]) {
+      const v = await validateProviderUrl(url, { timeoutMs: 300 });
+      expect(v.ok, url).toBe(false);
+    }
+  });
+
+  it("регрессии: mapped-loopback разрешён, private/blocked по-прежнему блокируются", async () => {
+    const loop = await validateProviderUrl("http://[::ffff:7f00:1]/", { timeoutMs: 300 });
+    expect(loop.ok).toBe(true); // 127.0.0.1 — политика D2
+    for (const url of [
+      "http://[::ffff:0:a9fe:a9fe]/",
+      "http://[::ffff:c0a8:1]/", // 192.168.0.1 — private
+    ]) {
+      const v = await validateProviderUrl(url, { timeoutMs: 300 });
+      expect(v.ok, url).toBe(false);
+    }
+    // Легитимный одногрупповой tail ≤ 0xff (0.0.0.X) — прежний путь 0/8-блока не сломан.
+    const small = await validateProviderUrl("http://[::ffff:ff]/", { timeoutMs: 300 });
+    expect(small.ok).toBe(false); // 0.0.0.255 → blocked 0/8
+  });
+});
+
+// ─── iter4 A/S1: политика ::/96 ──────────────────────────────────────────────
+
+describe("iter4 A/S1 — ::/96 (v6-литералы с «::»-префиксом, кроме ::1)", () => {
+  it("::a9fe:a9fe → BLOCKED (bare ::/96; был ALLOWED)", () => {
+    expect(isBlockedIp("::a9fe:a9fe")).toBe(true);
+  });
+
+  it(":: (unspecified) и ::2 — блокируются; ::1 / 0:0:0:0:0:0:0:1 — разрешены", () => {
+    expect(isBlockedIp("::")).toBe(true);
+    expect(isBlockedIp("::2")).toBe(true);
+    expect(isBlockedIp("::1")).toBe(false); // loopback — политика D2
+    expect(isBlockedIp("0:0:0:0:0:0:0:1")).toBe(false);
+  });
+
+  it("DNS-путь: резолв в ::a9fe:a9fe → host отклонён (тот же isBlockedIp)", async () => {
+    const evilLookup = async () => [{ address: "::a9fe:a9fe" }];
+    const v = await validateProviderUrl("http://ssrf.local/", { lookup: evilLookup, timeoutMs: 300 });
+    expect(v.ok).toBe(false);
+    expect(v.reason).toContain("SSRF");
+  });
+
+  it("регрессия mapped-форм без изменений: ::ffff:a9fe:a9e/::ffff:7f00:1/публичные", () => {
+    // Семантика декодера НЕ задета ::/96-веткой (mapped обрабатывается РАНЬШЕ).
+    expect(isBlockedIp("::ffff:a9fe:a9fe")).toBe(true);
+    expect(isBlockedIp("::ffff:7f00:1")).toBe(false); // loopback allow
+    expect(isBlockedIp("::ffff:5db8:d822")).toBe(false); // public 93.184.216.34
+    // NAT64 64:ff9b::/32 не начинается с «::» — вне ::/96-блока (см. шапку guard'а).
+    expect(isBlockedIp("64:ff9b::a9fe:a9fe")).toBe(false);
+  });
+});
+
 // ─── #1/#2/R4: resolveAllowedOrigins матрица источников (D-S2) ──────────────
 
 describe("resolveAllowedOrigins — fail-closed матрица (Wave S2)", () => {
@@ -171,6 +241,15 @@ describe("resolveAllowedOrigins — fail-closed матрица (Wave S2)", () =>
     );
     expect(res.origins).toEqual(["http://localhost:5173"]);
     expect(res.strictLoopback).toBe(false);
+  });
+
+  it("iter4 #14: auth.allowedOrigins: null — «задан но битый» → strictLoopback (root не участвует)", () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    // nested !== undefined → секция auth.* считается ЗАДАННОЙ: root-источник перекрывается,
+    // env пуст → 0 распарсено → fail-closed.
+    const res = resolveAllowedOrigins({ auth: { allowedOrigins: null }, allowedOrigins: ["http://root.test"] });
+    expect(res.origins).toEqual([]);
+    expect(res.strictLoopback).toBe(true);
   });
 
   it("ничего задано → эвристика (strict=false), без warn", () => {

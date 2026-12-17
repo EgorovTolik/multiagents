@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Dispatch, ReactNode, SetStateAction } from "react";
-import type { Message } from "../api";
+import type { Message, SendResult } from "../api";
 import { MessageRow, messageKey } from "./MessageRow";
 import { buildChatRows, ThinkingGroupRow, type ChatRow } from "./ChatRows";
 import { Lightbox } from "./Lightbox";
@@ -46,17 +46,20 @@ interface UseChatSendOptions {
    */
   connected: boolean;
   /**
-   * Отправка сообщения. Возвращает false, если api.send сообщил о дропе из
-   * переполненного outbox (#6/R11) — тогда sentText-guard сбрасывается, чтобы
-   * компер не блокировался навсегда в ожидании подтверждения.
+   * Отправка сообщения. Возвращает SendResult (iter4 #4/W1) либо void (асинхронные
+   * потребители вроде handleFlowSend обрабатывают результат сами). evictedOlder=true
+   * означает «вытеснено СТАРОЕ, текущее в очереди» — не потеря current.
    */
-  onSend: (text: string, files?: AttachedFile[]) => boolean | void;
+  onSend: (text: string, files?: AttachedFile[]) => SendResult | void;
   onInputChange: (value: string) => void;
   setSentText: (value: string | null) => void;
   setAttachedFiles: Dispatch<SetStateAction<AttachedFile[]>>;
   /** Тост-канал (WP-R2e/L6): «Нет соединения — сообщение в очереди». Опционально. */
   notify?: (text: string) => void;
 }
+
+/** iter4 #9: watchdog sentText — сколько ждём ack от сервера до тоста-предупреждения. */
+const SENT_TEXT_ACK_TIMEOUT_MS = 15_000;
 
 /** Общий handleSend обоих чатов: trim-guard, sentText-guard, очистка. */
 export function useChatSend({
@@ -81,18 +84,39 @@ export function useChatSend({
     // guard до получения подтверждения), чтобы постановка в очередь была видимой.
     if (!connected) notify?.("Нет соединения — сообщение в очереди");
     setSentText(text || "(файл)");
-    const dropped =
-      onSend(text || "Посмотри на файл", attachedFiles.length > 0 ? attachedFiles : undefined) === false;
-    if (dropped) {
-      // #6/R11: outbox переполнен — самое старое сообщение отброшено; sentText-guard
-      // держал бы компер заблокированным до message_received, которое может не прийти.
-      // Разблокируем и честно предупреждаем.
+    const res = onSend(
+      text || "Посмотри на файл",
+      attachedFiles.length > 0 ? attachedFiles : undefined
+    );
+    // iter4 #4/W1: разведено явно. Текущее сообщение по drop-oldest политике НЕ
+    // теряется при переполнении outbox — раньше один `false` лгал дважды (и
+    // «current потерян», и «старое дропнуто молча»).
+    if (res && !res.delivered && res.evictedOlder) {
+      // Закешировано + вытеснено старое: message физически в outbox и уйдёт при
+      // реконнекте; sentText сбрасываем (composer разблокирован), тост — инфо про
+      // вытесненное (не error: текущее сообщение не потеряно).
       setSentText(null);
-      notify?.("Сообщение не доставлено — соединение потеряно");
+      notify?.("Очередь переполнена — самое старое сообщение удалено");
     }
+    // delivered или чисто queued — без паники: queued-сообщение молча уйдёт при
+    // реконнекте, sentText-guard снимётся по message_received (как и до iter4).
     onInputChange("");
     setAttachedFiles([]);
   }, [input, attachedFiles, sentText, connected, onSend, onInputChange, setSentText, setAttachedFiles, notify]);
+
+  // iter4 #9: watchdog sentText — если при ТОКЩЕМ connected sentText держится
+  // дольше SENT_TEXT_ACK_TIMEOUT_MS без сброса по message_received/assistant_end,
+  // значит ack не придёт никогда → тост-предупреждение (sentText намеренно НЕ
+  // сбрасываем: composer-guard остаётся, пользователь видит состояние). Offline-
+  // логика не конфликтует: таймер живёт только пока connected=true; при разрыве
+  // cleanup гасит его, после реконнекта эффект перезапускается с нуля.
+  useEffect(() => {
+    if (!connected || sentText === null) return;
+    const timer = setTimeout(() => {
+      notify?.("Сервер не подтвердил доставку");
+    }, SENT_TEXT_ACK_TIMEOUT_MS);
+    return () => clearTimeout(timer);
+  }, [connected, sentText, notify]);
 }
 
 /** Автофокус поля ввода после завершения ответа агента (главный чат/обучение). */

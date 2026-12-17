@@ -261,11 +261,19 @@ Origin-check по умолчанию эвристический: разреше�
 { "auth": { "allowedOrigins": ["http://localhost:5173", "http://localhost:3000"] } }
 ```
 
-- Либо env fallback (comma-separated): `MULTIAGENTS_ALLOWED_ORIGINS="http://localhost:5173,..."`;
-  приоритет у конфига, env используется если из конфига ничего не распарсилось.
 - Значения — полные origins (`scheme://host[:port]`), без path/slash; non-http(s) entry
-  пропускаются при разборе.
-- Пустой/отсутствующий список = прежнее loopback-поведение (обратная совместимость).
+  пропускаются при разборе (per-entry skip с warn — битая запись не роняет auth).
+- Матрица источников (fail-closed): **первый заданный** из `auth.allowedOrigins` →
+  корневой `allowedOrigins` → env `MULTIAGENTS_ALLOWED_ORIGINS` (comma-separated).
+  Секция `auth.*` перекрывает корневую даже если пуста/битая («задана»);
+  явный пустой `[]` больше не глушит env-fallback — env consulted, пока ни один
+  источник не дал распарсенных origins.
+- Битый источник (entries были, но 0 распарсилось) → loud warn + строгий
+  loopback-only режим (Host-эвристика отключается) — вместо тихого отката на
+  открытую эвристику. В этом режиме manual bootstrap для non-loopback клиентов
+  отклоняется (403): токен отдаётся только loopback Host/Origin.
+- Ничего не задано = прежнее loopback-поведение Host-эвристикой
+  (обратная совместимость).
 - При непустом списке: Origin запроса обязан строго входить в allowlist (Host-эвристика
   отключается), а **bootstrap отдаёт токен только если Host или Origin запроса ∈ allowlist**
   (rebinding с подделанным Host получает 403 без токена). Origin-less запросы (curl/native)
@@ -273,7 +281,7 @@ Origin-check по умолчанию эвристический: разреше�
 
 ### Exposure токена в URL
 
-Токен передаётся в query WS-upgrade (`ws://host:3000/ws?token=*** — это значит, что он попадёт
+Токен передаётся query WS-upgrade'а (query-параметр `token`) — это значит, что он попадёт
 в **логи прокси/DevTools/историю браузера**. Рекомендации:
 
 - для non-loopback bind задавайте `allowedOrigins` со списком именно тех origin'ов,

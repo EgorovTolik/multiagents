@@ -1,5 +1,5 @@
 import { useCallback } from "react";
-import type { AgentInfo, ClientApi, ContextMeta, Handoff, Message, SkillInfo } from "../api";
+import type { AgentInfo, ClientApi, ContextMeta, Handoff, Message, SendResult, SkillInfo } from "../api";
 import { ChatHeader } from "./ChatHeader";
 import { InputArea, type AttachedFile } from "./InputArea";
 import { ChatSurface, useAutoFocusInput, useChatSend } from "./ChatCore";
@@ -45,8 +45,11 @@ export interface ChatComponentProps {
 
   /** Колбэк добавления файлов */
   onAddFiles: (files: FileList | File[]) => void;
-  /** Колбэк для отправки сообщения (false — дроп из outbox, см. useChatSend/#6). */
-  onSend: (text: string, files?: AttachedFile[]) => boolean | void;
+  /**
+   * Колбэк для отправки сообщения; результат SendResult (iter4 #4/W1) либо void
+   * (асинхронные потребители обрабатывают исход сами, см. useChatSend).
+   */
+  onSend: (text: string, files?: AttachedFile[]) => SendResult | void;
   /** Колбэк применения навыков */
   onApplySkills: (ids: string[]) => void;
   /** Колбэк отмены передачи */

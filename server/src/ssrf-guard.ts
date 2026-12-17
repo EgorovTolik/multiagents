@@ -25,6 +25,13 @@
  *   resolver-вызова; домен, который «позеленел» на проверке и переехал на metadata IP,
  *   теоретически пройдёт. Полная защита = pin resolved IP у transport SDK (out of scope).
  * - Guard вызывается И наPUT-валидации И перед каждым fetch списка моделей.
+ * - ::/96 (iter4 A/S1): v6-литералы с «::»-префиксом (кроме ::1) блокируются —
+ *   к ним относятся ::a9fe:a9fe, :: и прочие сжатые формы. Ограничение NAT64
+ *   (64:ff9b::/32): префикс НЕ начинается с «::», поэтому NAT64-адреса вида
+ *   64:ff9b::a9fe:a9fe в ::/96-блок не попадают и обрабатываются общей v6-веткой
+ *   (публичный unicast → allowed). Если policy когда-нибудь потребует резать и NAT64
+ *   (например, для инкапсуляции metadata внутри 64:ff9b::/32) — нужен отдельный
+ *   диапазон-чек по head-группе 0x64ff9b; сейчас осознанно out of scope.
  */
 
 import { promises as dnsPromises } from "node:dns";
@@ -62,6 +69,7 @@ function parseIPv4(ip: string): [number, number, number, number] | null {
  * - ведущие нулевые группы — padding нормализации, отбрасываются:
  *   ::ffff:0:a9fe:a9fe ≡ ::ffff:0:0:a9fe:a9fe ≡ ::ffff:a9fe:a9fe (live-зонд обхода закрыт);
  * - 1 группа → только младшие 16 бит: ::ffff:X = 0.0.0.X (естественно блокируется 0/8);
+ *   tail > 0xff — неканоничная форма (iter4 #1, fail-closed);
  * - любая иная длина остатка (::ffff:1:a9fe:a9fe и т.п., лишние байты) →
  *   неканоничная/suspicious форма: вызывающая сторона обязана fail-closed (блокировать).
  * WHATWG URL нормализует [::ffff:169.254.169.254] → [::ffff:a9fe:a9fe], поэтому
@@ -95,6 +103,9 @@ function decodeMappedIPv4(rawIp: string): MappedDecode {
   }
   if (rest.length === 1) {
     // ::ffff:X — только младшие 16 бит → v4 0.0.0.X (заблокируется диапазоном 0/8).
+    // iter4 #1: tail > 0xff — неканоничная форма («0.0.0.43518» = невалидный октет,
+    // раньше давал fail-open в URL-пути validateProviderUrl) → suspicious.
+    if (rest[0] > 0xff) return { kind: "suspicious" };
     return { kind: "v4", ip: `0.0.0.${rest[0]}` };
   }
   // Лишние/неканоничные байты — fail-closed.
@@ -149,7 +160,10 @@ export function isBlockedIp(ip: string): boolean {
   // IPv6
   const norm = ip.toLowerCase().replace(/^\[|\]$/g, "");
   if (isLoopbackIp(norm)) return false; // ::1 — loopback, не «blocked»
-  if (norm === "::") return true; // unspecified
+  // iter4 A/S1: всё остальное с «::»-префиксом (::/96: ::a9fe:a9fe, :: и т.п.) — блокируем.
+  // Mapped-формы ::ffff:<tail> декодируются выше и до этой ветки не доходят (семантика
+  // не задета); NAT64 64:ff9b::/32 начинается не с «::» — см. шапку «ОГРАНИЧЕНИЯ».
+  if (norm.startsWith("::")) return true;
   const firstGroup = norm.split("::")[0].split(":")[0];
   const head = parseInt(firstGroup || "0", 16);
   if (!Number.isNaN(head)) {
@@ -232,6 +246,12 @@ export async function validateProviderUrl(
     const dec = decodeMappedIPv4(ip);
     if (dec.kind === "suspicious") {
       return { ok: false, reason: `SSRF: адрес провайдера ${ip} — неканоничная форма ::ffff: (fail-closed)` };
+    }
+    // iter4 #1 (defense-in-depth): декодированный v4 обязан быть валидным dotted-quad.
+    // Раньше одногрупповой tail > 0xff порождал «0.0.0.<N>» с невалидным октетом →
+    // isLoopbackIp/isBlockedIp оба падали в «прочие v6» → ALLOWED (live fail-open).
+    if (dec.kind === "v4" && parseIPv4(dec.ip) === null) {
+      return { ok: false, reason: `SSRF: адрес провайдера ${ip} — невалидный декодированный v4 (fail-closed)` };
     }
     const checkIp = dec.kind === "v4" ? dec.ip : ip;
     if (isLoopbackIp(checkIp)) return { ok: true, url: rawUrl.trim() };

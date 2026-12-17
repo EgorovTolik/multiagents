@@ -121,12 +121,14 @@ export default function MistakesPage({ analyzedCtxId, api, agents, notify }: Mis
       }
 
       // Отправить сообщение через WebSocket (files → ws-контракт {filename, content}).
-      // #6/R11: при дропе из переполненного outbox разблокируем sentText и предупреждаем —
-      // иначе flowSentText залип бы навсегда в ожидании message_received.
-      const dropped = sendFlowMessage({ type: "message", ctxId: sessionId, text, files: toWsFiles(files) }) === false;
-      if (dropped) {
+      // iter4 #4/W1: evictedOlder=true — вытеснено СТАРОЕ из переполненного outbox,
+      // текущее сообщение в очереди и уйдёт при реконнекте; sentText сбрасываем
+      // (composer разблокирован), тост — инфо про вытесненное. Чисто queued —
+      // молча ок: sentText-guard снимётся по message_received после flush.
+      const res = sendFlowMessage({ type: "message", ctxId: sessionId, text, files: toWsFiles(files) });
+      if (!res.delivered && res.evictedOlder) {
         setFlowSentText(null);
-        notify?.("Сообщение не доставлено — соединение потеряно");
+        notify?.("Очередь переполнена — самое старое сообщение удалено");
       }
     },
     [getSessionId, ensureSession, sendFlowMessage, notify]
@@ -184,7 +186,7 @@ export default function MistakesPage({ analyzedCtxId, api, agents, notify }: Mis
             setAttachedFiles={setFlowAttachedFiles}
             onAddFiles={addFlowFiles}
             onSend={(text, files) => {
-              // Асинхронный handleFlowSend сам обрабатывает дроп outbox внутри (#6/R11),
+              // Асинхронный handleFlowSend сам обрабатывает исход outbox внутри (iter4 #4/W1),
               // поэтому результат сюда не пробрасываем (void — useChatSend не трогает).
               void handleFlowSend(text, files);
             }}

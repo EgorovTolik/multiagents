@@ -305,6 +305,13 @@ export class Plan {
     // из-за чего план выглядел «fresh». _isCacheStale/_isCacheStaleSync
     // считают такой план устаревшим без stat. Снимается успешным save().
     this._forceStale = false;
+    // iter4 #6: evidence-флаг коммита save(). Сбрасывается НА ВХОДЕ каждой
+    // попытки save() и выставляется в _saveLocked сразу после успешного
+    // atomic rename. Читается вызывающими (цикл save-фазы applyEditBatch)
+    // при throw из save(): «save вернулся» — недостаточный признак коммита,
+    // бросок ПОСЛЕ rename (напр. сбой в lock-release finally) означал бы
+    // записанный диск без force-stale → rolled-back память поверх свежего диска.
+    this._lastSaveCommitted = false;
   }
 
   /**
@@ -395,6 +402,10 @@ export class Plan {
    * finally при любой ошибке записи.
    */
   async save() {
+    // iter4 #6: свежий evidence-флаг НОВОЙ попытки коммита — сброс до всех
+    // проверок/лока, чтобы stale-значение прошлой успешной save не
+    // «закоммитилось» ложно, если текущая попытка упала до rename.
+    this._lastSaveCommitted = false;
     if (!this.filePath) {
       throw new Error(`Cannot save plan ${this.id}: filePath is not set`);
     }
@@ -483,6 +494,15 @@ export class Plan {
         // 5. Атомарное переименование временного файла в основной
         await rename(tempFilePath, filePath);
         renamed = true;
+        // iter4 #6: EVIDENCE коммита — файл атомарно заменён на диске. Если
+        // после этой точки будет бросок (напр. сбой в lock-release finally,
+        // выполняемом ниже), save() всё равно «committed»: batch-rollback
+        // по флагу выставит force-stale вместо маскировки rolled-back памяти
+        // поверх свежего диска. Выбор варианта: флаг в _saveLocked выбран как
+        // наименее инвазивный — эвиденс по stat (_diskSnapshot/mtime/size)
+        // хрупок (окно между rename и stat, гранулярность mtime), а здесь
+        // точка ровно та, где rename доказанно состоялся.
+        this._lastSaveCommitted = true;
       } finally {
         // При любой ошибке записи временный файл не остаётся мусором
         if (!renamed) {
@@ -819,6 +839,12 @@ export class Plan {
       // findStepById), и load-bearing для нормализации D-S1: touchContainer
       // поднимается по parentPlan от inline-owner'а до ближайшего Plan.
       step.parentPlan = owner;
+      // iter4 B#2: присваивание идемпотентно, когда owner — фактический
+      // контейнер списка (повторный locate даёт то же значение; см. тесты
+      // t2.test.js). Единственный неидемпотентный edge — shared step object
+      // в ДВУХ списках: parentPlan «плавает» между контейнерами (последний
+      // locate wins). Поведение НЕ меняем (решение #14): переназначение
+      // load-bearing для parentPlan-walk нормализации _nearestPlanContainer.
       if (step.id === stepId) return { step, list, index: i, owner };
     }
     // Рекурсия по каждому элементу списка (порядок как у PlanStep.findStepById:
@@ -927,6 +953,9 @@ export class Plan {
     let addedStepId = null;
     /** Сироты подплана на orphan-cleanup после успеха: {planFile, owner} */
     const orphanCandidates = [];
+    // iter4 #6: root-save коммитнулся и бросил ПОСЛЕ rename → тот же
+    // masking-риск, что у embedded (читается в catch после save-фазы).
+    let rootCommitted = false;
 
     try {
       // 1. Meta-поля плана
@@ -971,19 +1000,51 @@ export class Plan {
           // ссылка на файл подплана ВНУТРИ embedded-дерева (raw owner —
           // PlanStep внутри подплана) не находилась бы сканом собственного
           // дерева контейнера и сирота удалялась бы при живой ссылке.
-          orphanCandidates.push({
-            planFile: found.step.planFile,
-            owner: this._nearestPlanContainer(found.owner) ?? found.owner
-          });
+          // iter4 #5 (fail-safe, решение D-T2): если нормализация дала null
+          // (сломанная parentPlan-цепочка / depth-guard) — НЕ пушим кандидата
+          // вовсе: conservative «do not delete». Pre-fix fallback
+          // «?? found.owner» пушил raw PlanStep-owner → в orphan-скане
+          // ownerSteps=[] (owner не Plan) → embedded-ссылки пропускаются →
+          // сирота удаляется при живой ссылке — ровно тот failure-mode,
+          // который чинил S1. Пропуск кандидата оставляет возможный мусор
+          // на диске — принятая цена консервативности.
+          const normalizedOwner = this._nearestPlanContainer(found.owner);
+          if (normalizedOwner) {
+            orphanCandidates.push({ planFile: found.step.planFile, owner: normalizedOwner });
+          } else {
+            getLogger().debug(
+              `[plan] WP-R3c batch: orphan-candidate "${found.step.planFile}" ПРОПУЩЕН — `
+              + `owner не нормализуется до Plan-контейнера (iter4 #5: conservatively оставляем файл)`
+            );
+          }
         }
       }
 
       // --- Фаза сохранения: по одному save на файл (embedded → корень) ---
       for (const p of dirtyEmbedded) {
-        await p.save();
-        committedEmbedded.add(p); // WP-S1 (#4): файл реально записан — кандидат на force-stale
+        // iter4 #6: свежий evidence-флаг КАЖДОЙ попытки — сброс здесь (а не
+        // только внутри save()), чтобы классификация не читала stale-значение
+        // прошлой успешной save, если текущая попытка упала до rename.
+        p._lastSaveCommitted = false;
+        try {
+          await p.save();
+          committedEmbedded.add(p); // WP-S1 (#4): файл реально записан — кандидат на force-stale
+        } catch (e) {
+          // iter4 #6: save() бросил — но atomic rename мог уже состояться
+          // (сбой ПОСЛЕ rename внутри _saveLocked, напр. lock-release
+          // finally). «Save не вернулся» ≠ «не закоммичен»: читаем
+          // evidence-флаг, выставленный в _saveLocked сразу после rename.
+          if (p._lastSaveCommitted) committedEmbedded.add(p);
+          throw e;
+        }
       }
-      await this.save();
+      this._lastSaveCommitted = false; // iter4 #6: то же для root-попытки
+      try {
+        await this.save();
+      } catch (e) {
+        rootCommitted = this._lastSaveCommitted; // iter4 #6: тот же риск для root-save
+        throw e;
+      }
     } catch (e) {
       // Zero-mutation откат памяти: диск не тронут ЛИБО partial-commit'нут
       // (см. force-stale ниже). Память восстанавливается из снапшотов.
@@ -1005,6 +1066,11 @@ export class Plan {
         // (Partial-new disk state — задокументированный multi-file долг.)
         if (committedEmbedded.has(plan)) plan._forceStale = true;
       }
+      // iter4 #6: root-save тоже мог закоммититься и бросить ПОСЛЕ rename —
+      // rolled-back память root ≡ старому снапшоту, но диск новее: метка
+      // evict'ит кэш и loadPlan перечитает (defense-in-depth: без refresh
+      // _diskSnapshot stat-сверка обычно уже ловит divergence).
+      if (rootCommitted) this._forceStale = true;
       throw e;
     }
 

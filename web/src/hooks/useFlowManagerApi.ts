@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getJSON, postJSON } from "../api";
-import type { ClientApi, Message, ServerMsg } from "../api";
+import type { ClientApi, Message, SendResult, ServerMsg } from "../api";
 import { useMessageStreamer } from "./useMessageStreamer";
 
 /** Сырое сообщение из GET /api/contexts/:id/messages. */
@@ -137,9 +137,9 @@ export function useFlowManagerApi({ api, analyzedCtxId }: UseFlowManagerApiOptio
   const getSessionId = useCallback((): string | null => sessionIdRef.current, []);
 
   // Отправка через общий сокет: при отсутствии соединения сообщение уйдёт в outbox.
-  // #6/R11: пробрасываем результат api.send (false = дроп из переполненного outbox).
+  // iter4 #4/W1: пробрасываем SendResult (evictedOlder ≠ lost — см. api.ts).
   const send = useCallback(
-    (message: { type: string; ctxId?: string; text?: string; files?: { filename: string; content: string }[] }): boolean => {
+    (message: { type: string; ctxId?: string; text?: string; files?: { filename: string; content: string }[] }): SendResult => {
       return apiSend(message);
     },
     [apiSend]

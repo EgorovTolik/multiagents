@@ -393,13 +393,22 @@ export async function errorFromResponse(res: Response): Promise<string> {
   return `HTTP ${res.status}`;
 }
 
+/**
+ * Результат send() (iter4 #4/W1): outcomes разделены явно.
+ * - delivered=true                — ws открыт, message отправлен сейчас;
+ * - delivered=false, evictedOlder=false — чисто закешировано в outbox, уйдёт при
+ *   реконнекте (flush'ом); «потеря current» здесь невозможна по drop-oldest;
+ * - delivered=false, evictedOlder=true  — закешировано, НО из переполненного
+ *   outbox вытеснено самое СТАРОЕ сообщение (текущее всё равно в очереди).
+ */
+export interface SendResult {
+  delivered: boolean;
+  evictedOlder: boolean;
+}
+
 export interface ClientApi {
-  /**
-   * Отправка сообщения (online — сразу; offline — в outbox).
-   * #6/R11: возвращает false, если outbox переполнен и самое старое сообщение
-   * отброшено — потребителю нужно разблокировать sentText-guard (см. useChatSend).
-   */
-  send: (msg: unknown) => boolean;
+  /** Отправка сообщения (online — сразу; offline — в outbox). См. SendResult. */
+  send: (msg: unknown) => SendResult;
   status: ConnStatus;
   /** Подписка на входящие сообщения общего сокета (для второй «сессии» без своего WS — WP-11). */
   subscribe: (listener: (msg: ServerMsg) => void) => () => void;
@@ -423,19 +432,22 @@ export function useServer(
   const [status, setStatus] = useState<ConnStatus>("connecting");
 
   // Стабильные ссылки — потребители (хуки) могут ставить их в deps эффектов.
-  const send = useCallback((msg: unknown): boolean => {
+  // iter4 #4/W1: возвращаем SendResult вместо булев falloff'а — старый `false`
+  // означал «что-то дропнуто», но текущее message ВСЕГДА оставалось в outbox и
+  // скорее всего доставится; потребитель не различал «lost current» vs «evicted old».
+  const send = useCallback((msg: unknown): SendResult => {
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(msg));
-      return true;
+      return { delivered: true, evictedOlder: false };
     }
     // Offline-outbox (WP-11): сообщение не теряется молча — встаёт в очередь
     // и flush'ится по порядку после onopen. Лимит — старше отбрасываем с warn.
     const outbox = outboxRef.current;
-    let droppedAny = false;
+    let evictedOlder = false;
     if (outbox.length >= OUTBOX_MAX) {
       const dropped = outbox.shift();
-      droppedAny = true;
+      evictedOlder = true;
       console.warn(
         `[ws] Outbox переполнен (${OUTBOX_MAX}): отброшено самое старое сообщение «${
           (dropped as { type?: string })?.type ?? "?"
@@ -443,9 +455,7 @@ export function useServer(
       );
     }
     outbox.push(msg);
-    // #6/R11: сообщаем вызывающему о дропе — sentText-guard комопера иначе ждёт
-    // подтверждения, которое может никогда не прийти (composer блокировался навсегда).
-    return !droppedAny;
+    return { delivered: false, evictedOlder };
   }, []);
 
   const subscribe = useCallback((listener: (msg: ServerMsg) => void) => {
@@ -459,12 +469,17 @@ export function useServer(
     let closed = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let attempt = 0; // счётчик подряд идущих неудачных реконнектов для backoff
-    // WP-R9: эвристика auth-reject срабатывает только для ПЕРВОГО-ever провала
-    // (соединения ещё не было вовсе) и ровно один раз; закрытие уже РАБОТАВШЕГО
-    // сокета «перед открытием» чаще всего означает, что сервер просто лежит/
-    // перезапускается → обычный реконнект без invalidate/bootstrap.
-    let everConnected = false;
-    let startupReauthDone = false;
+    // iter4 #3 (эволюция WP-R9): streak-based rebootstrap. Старая эвристика
+    // требовала !everConnected — т.е. первый-ever провал; ротация токена
+    // сервером ПОСЛЕ первого успешного коннекта оставляла stale cachedToken
+    // навсегда (reconect'ы с ним, everConnected глушит rebootstrap). Теперь:
+    // счётчик close-before-open подряд внутри эпизода; сброс на каждом onopen,
+    // инкремент на close сокета, который не открывался. Сервер просто лежал →
+    // первая попытка ретрая обычно проходит (streak сбрасывается, bootstrap-
+    // шума как в R9 нет); ротация токена → вторая неудачная попытка ПОДРЯД
+    // триггерит invalidateAuthToken()+fresh bootstrap ОДИН раз за эпизод.
+    let closeBeforeOpenStreak = 0;
+    let episodeReauthDone = false;
     // WP-B: до первого connect получаем auth-токен (bootstrap); реконнекты уже
     // используют кэшированный токен синхронно в wsUrl().
 
@@ -487,12 +502,13 @@ export function useServer(
       setStatus("connecting");
       const ws = new WebSocket(wsUrl());
       wsRef.current = ws;
-      // Открывался ли сокет хоть раз — для WP-R2c: close до первого onopen при
-      // заданном токене = вероятный auth-reject (сервер ротировал/включил auth).
+      // Открывался ли сокет этого эпизода хоть раз — close-before-open в счётчике
+      // iter4 #3 (streak close-before-open → один rebootstrap за эпизод).
       let everOpened = false;
       ws.onopen = () => {
         everOpened = true;
-        everConnected = true;
+        // iter4 #3: успешный коннект обнуляет streak close-before-open.
+        closeBeforeOpenStreak = 0;
         if (!closed) setStatus("connected");
         attempt = 0; // успешный коннект — сброс backoff
         flushOutbox(ws);
@@ -506,18 +522,18 @@ export function useServer(
         if (!closed) setStatus("disconnected");
         // Экспоненциальный backoff: 1s→2s→4s→…→30s.
         if (!closed) {
-          // WP-R9 (эволюция WP-R2c-эвристики): «close до первого onopen при
-          // непустом токене» раньше триггерил invalidate+bootstrap на КАЖДОЙ попытке,
-          // пока сервер лежит (рестарт выглядел как auth-reject — шум bootstrap'ов).
-          // Теперь invalidate делается только если:
-          //   • сокет не открывался И соединения не было вообще (первый-ever провал),
-          //   • и re-auth ещё не пробовали в этом эпизоде (startupReauthDone).
-          // Для «сервер лежал/перезапускался» — просто реконнект с текущим токеном.
-          // Ротация токена в рантайме параллельно покрыта 401-путём apiFetch и
-          // wsUrl(), читающим currentAuthToken() заново на каждой попытке.
-          if (!everOpened && !everConnected && !startupReauthDone && currentAuthToken()) {
+          // iter4 #3: учитываем close-before-open в streak; две неудачные попытки
+          // подряд при непустом токене → один rebootstrap за эпизод. Первая
+          // неудача ничего не делает: если сервер просто лежал/рестартовался,
+          // ретрай обычно проходит и streak сбрасывается onopen'ом.
+          if (!everOpened) closeBeforeOpenStreak += 1;
+          if (
+            closeBeforeOpenStreak >= 2 &&
+            !episodeReauthDone &&
+            currentAuthToken()
+          ) {
             invalidateAuthToken();
-            startupReauthDone = true;
+            episodeReauthDone = true;
           }
           const delay = nextReconnectDelayMs(attempt);
           attempt += 1;
