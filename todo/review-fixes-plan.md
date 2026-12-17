@@ -107,7 +107,16 @@
 ## Wave 2 — параллельно (после Wave 1 в неё не пересекаться)
 
 ### WP-B 🔴 Периметр: auth WS/REST + лимиты + SSRF
-**Файлы:** `server/src/index.ts`, `bind-host.ts`, `api/config.ts`, `providers.ts`, `web/src/api.ts`
+
+**Статус: ✅ ЗАВЕРШЁН (2026-12-17).** Все пункты закрыты:
+- **Auth WS/REST (C1):** новый модуль `server/src/auth.ts` (trust-модель в шапке). Режимы: (1) нет authToken + loopback-bind → auth выключен, работает Origin-check; (2) authToken задан → обязателен везде (WS `?token=*** REST `X-Token`, constant-time сравнение); (3) bind≠loopback без токена → **fail-fast при старте** (выбран вместо сюрприз-генерации — детерминированный конфиг предсказуемее записи в config.json). Origin-allowlist: origin == Host сервера + localhost/127.0.0.1/::1 любой порт (vite :5173). Токен web-клиент получает `GET /api/auth/bootstrap` — только loopback remoteAddress (+Origin-check), для не-loopback устройств — ручной `?token=*** сверкой с конфигом. Веб-клиент (`web/src/api.ts`): initAuthToken() перед connect(), `apiFetch`/authHeader() прокинуты во все REST-хелперы api.ts + прямые fetch в SettingsPage/SkillsPage/useFlowManagerApi; reconnect/backoff сохранён.
+- **SSRF-guard (kling#5):** `server/src/ssrf-guard.ts` — схема http/https, credentials запрещены, порт 1–65535, literal/резолв-проверка: loopback разрешён (eac-mac-ai localhost:44221), private/link-local/metadata (10/8, 172.16/12, 192.168/16, 169.254/16 incl. 169.254.169.254, CGNAT, multicast/reserved, fc00::/7, fe80::/10, fec0::/12) заблокированы; NXDOMAIN/таймаут резолва (2.5с, .local на macOS ~5с!) → пропуск. Применён: PUT /api/config (url-без-изменений не перепроверяются), providers.ts (registerProjectProviders/ensureModelRegistered перед fetch), api/providers.ts GET models. Ограничение DNS-rebinding задокументировано в шапке.
+- **Config-валидация (M5/kling#7):** `validateConfigValues` — port int 1–65535, maxHandoffs/maxRecoveries int ≥0, stallTimeoutMs >0, maxUploadSizeMb >0, recoveryMode enum, model строка → 400 с details по полям; authToken: masked/absent→оставить, ""→очистить, <8 симв→400; запись config.json атомарно (`writeJsonAtomic` tmp+rename в utils.ts; также resetAgentModel/correctAgentModels в providers.ts); GET маскирует authToken как apiKey.
+- **WS-лимиты (kling#13):** `computeWsLimits(maxUploadSizeMb)` — maxTextChars 200K (константа), maxFiles 20, maxFileBytes = maxUploadSizeMb (после base64-decode); нарушение → ws error-событие через существующий parseClientMessage-путь (соединение живо).
+- **mediaType вложений (H1/L6):** `server/src/attachments.ts` — magic-bytes sniff (png/jpeg/gif/webp/bmp) приоритетнее расширения; index.ts прокидывает реальный mime + реальный размер байт (точная формула по base64, без decode) в imageFiles → runner promptOpts.images; уникализатор имён в runner.ts (randomHex(3) в `${ms}-{rand}-{stamp}${ext}`).
+- Тесты: новые ws-auth.test.ts / ssrf-guard.test.ts / attachments.test.ts + расширены config-api (валидация/authToken/SSRF), ws-validation (лимиты), providers (mock renameSync). Сервер: tsc 0, vitest 378/378; web: tsc 0, eslint 0 errors.
+
+**Файлы:** `server/src/index.ts`, `bind-host.ts`, `api/config.ts`, `providers.ts`, `web/src/api.ts` (+ новые auth.ts/ssrf-guard.ts/attachments.ts и тесты)
 - Origin-check в ws-upgrade + shared-token (REST middleware); **обязательная auth при host≠localhost**; токен в web-клиенте
 - SSRF: валидация url провайдеров (scheme/host; приватные/link-local/metadata-эндпоинты или allowlist)
 - PUT /api/config: валидация значений (port, maxHandoffs, stallTimeoutMs, maxUploadSizeMb), атомарная запись
@@ -116,6 +125,16 @@
 
 ### WP-D 🟠 API-контракты и ошибки
 **Файлы:** `api/files.ts`, `api/mistakes.ts`, `api/training.ts`, `api/contexts.ts`, новый error-middleware, `api/{skills,agents,plans}.ts` (только формат ошибок)
+
+> **Статус: ✅ ЗАВЕРШЁН (2026-12-17)** — все пункты закрыты:
+> - Новый модуль `server/src/api-error.ts`: `sendError()` (единый «catch → JSON»: ErrorObject для прикладных кодов; INTERNAL_ERROR — internals только в лог, клиенту generic), `httpStatusForError()`, `apiErrorMiddleware()` (sync-throw роутеров → JSON вместо HTML-500; подключён хвостом во всех роутерах зоны). Express@4 async-rejection автоматически не ловит — в async-handler'ах try/catch + sendError.
+> - files.ts: SVG (превью) → **attachment** + nosniff + CSP `default-src 'none'` (raster inline сохранён); symlink-containment через `fs.realpathSync` обеих сторон (ctxDir и full, а также PREVIEWS_DIR); `\` добавлен в блок-лист имён превью.
+> - PUT /api/plans/:planId — реальный endpoint: title/description/status + statusUpdates[]/addStep/removeStep через делегаты PlanService; валидация всего тела до первой мутации (частичной мутации нет); broadcast `plan_updated` (second arg createPlansRouter; index.ts — one-line wiring).
+> - Новый клиентский путь: POST /api/contexts/:ctxId/plans/:planId/steps/:stepId/status {status} → setStepStatus → broadcast `plan_updated` (фронт-вайринг — WP-G).
+> - mistakes: POST /api/mistakes/sessions (+ совместимый POST work-on-mistakes-алиас, GET помечен deprecated) с in-flight promise-кэшем против race; `activeAgentId="flow-manager"` → константа.
+> - training: complete прокидывает ошибку (ErrorObject 500, internals в лог); deleteTraining — await disposeContext ПЕРЕД удалением (паттерн WP-C/M4); `updatedAt = new Date()` сверено с ContextMeta (поле объявлено как Date — корректно).
+> - contexts/sessions/tools/skills/agents — формат выровнен на ErrorObject+sendError; reset-сессий получил in-flight guard (409 при параллельном сбросе).
+> - Тесты: plans-api (PUT мутации/валидация/broadcast/IDOR + POST step-status), files-api (новый: SVG-заголовки, symlink-outside, `\` в превью), mistakes-api (новый: race = одна сессия), training-api (complete-ошибка видна клиенту; порядок dispose→delete). Один существующий ассерт plans-api переведён с `{error}` на `{code,message}`. Сервер: tsc 0 (зона D), vitest — зона D вся зелёная.
 - Единый формат ошибок `ErrorObject{code,message,details}` + middleware; убрать `String(e)` (утечка internals) с 500; HTML-500 от Express-default
 - files.ts: SVG → attachment/nosniff/CSP `default-src 'none'`; realpath-containment (symlink escape); `\` в именах превью
 - **Доделать `PUT /api/plans/:planId`** ✅ РЕШЕНИЕ (не удалять — недоделанная фича): реальный endpoint влияния пользователя на состояние плана из UI (статусы/структура шагов), поверх готовых делегатов PlanService (`setStepStatus`/`addStep`/`removeStep` — сейчас никем не вызываются) + broadcast `plan_updated`; delete-семантика tool vs PlanService унифицировать (детали тулов — WP-F)

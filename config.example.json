@@ -2,20 +2,12 @@
   "model": "eac-basalt/Inkling 2 Mini",
   "port": 3000,
   "providers": {
-    "eac-mac-ai": {
-      "url": "http://localhost:44221",
+    "provider-1": {
+      "url": "http://localhost",
       "apiKey": "REPLACE_ME"
     },
-    "eac-home-ai": {
-      "url": "http://YOUR_HOST:44221",
-      "apiKey": "REPLACE_ME"
-    },
-    "eac-work-ai": {
-      "url": "http://YOUR_HOST:44222",
-      "apiKey": "REPLACE_ME"
-    },
-    "eac-basalt": {
-      "url": "http://YOUR_HOST:37001",
+    "provider-2": {
+      "url": "http://YOUR_HOST",
       "apiKey": "REPLACE_ME"
     }
   },
