@@ -195,7 +195,7 @@ export class ContextStore {
   }
 
   create(name: string, type: ContextType = "work"): ContextMeta {
-    const id = crypto.randomUUID().slice(0, 8);
+    const id = this.allocateCtxId();
     const meta: ContextMeta = {
       id,
       name: name.trim() || "Новая задача",
@@ -221,6 +221,34 @@ export class ContextStore {
     }
     this.save(meta, type);
     return meta;
+  }
+
+  /**
+   * Выделить свободный id контекста (WP-C/L5): crypto.randomUUID().slice(0,8) —
+   * всего 32 бита, при коллизии каталога create() молча перезаписал бы чужой
+   * контекст. Логика: пока каталог id занят в любом из трёх хранилищ,
+   * генерируем новый.
+   */
+  private allocateCtxId(): string {
+    let id = crypto.randomUUID().slice(0, 8);
+    while (this.isCtxIdTaken(id)) {
+      id = crypto.randomUUID().slice(0, 8);
+    }
+    return id;
+  }
+
+  /** Занят ли id: существует каталог контекста в обычном/training/mistakes хранилище. */
+  private isCtxIdTaken(id: string): boolean {
+    try {
+      return (
+        fs.existsSync(this.dir(id)) ||
+        fs.existsSync(this.trainingDir(id)) ||
+        fs.existsSync(this.mistakesDir(id))
+      );
+    } catch {
+      // id только что сгенерирован (hex8) — бросок невозможен, но не ломаем create().
+      return false;
+    }
   }
 
   /** Создать сессию работы над ошибками для анализируемого контекста. */
@@ -365,7 +393,12 @@ export class ContextStore {
       dir = this.dir(meta.id);
     }
     const p = path.join(dir, "context.json");
-    fs.writeFileSync(p, JSON.stringify(meta, null, 2));
+    // WP-C: атомарная запись — tmp + rename. Конкурентное чтение никогда не
+    // увидит полузаписанный файл; writeFileSync in-place рвал бы
+    // context.json при падении процесса посреди записи.
+    const tmp = `${p}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(meta, null, 2));
+    fs.renameSync(tmp, p);
     // WP-17/M8: явная инвалидация кэша — следующий get() перечитает файл
     // (не полагаемся на различимость mtime при быстрых последовательных записях).
     this.metaCache.delete(p);
@@ -507,15 +540,16 @@ export class ContextStore {
 
   appendMessage(ctxId: string, msg: Message) {
     const { dir, type } = this.resolveDir(ctxId);
+    const meta = this.get(ctxId);
+    // Delete-race guard (WP-C/M4): delete_context удалил каталог, пока ран/стрим
+    // ещё жив — осиротевший messages.jsonl не пересоздаём, сообщение пропускаем.
+    if (!meta) return;
     fs.appendFileSync(
       path.join(dir, "messages.jsonl"),
       JSON.stringify(msg) + "\n",
     );
-    const meta = this.get(ctxId);
-    if (meta) {
-      meta.lastMessageAt = msg.ts;
-      this.save(meta, type);
-    }
+    meta.lastMessageAt = msg.ts;
+    this.save(meta, type);
   }
 
   /** Добавить навыки в контекст. Возвращает обновлённые метаданные. */
@@ -541,7 +575,18 @@ export class ContextStore {
     const idx = typeof fromIndex === "number" ? fromIndex : Number(fromIndex);
     if (Number.isNaN(idx) || idx < 0) return [];
     // slice(0, idx) keeps indices 0..idx-1, removes idx and above
-    const remaining = lines.slice(0, idx).map((l) => JSON.parse(l));
+    // WP-C/M6: битая jsonl-строка не должна ронять truncateHistory в 500 —
+    // фильтруем как в readMessages (толерантность к повреждению).
+    const remaining = lines
+      .slice(0, idx)
+      .map((l) => {
+        try {
+          return JSON.parse(l);
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean);
     fs.writeFileSync(p, remaining.map((m) => JSON.stringify(m)).join("\n") + (remaining.length ? "\n" : ""), "utf8");
     return remaining;
   }

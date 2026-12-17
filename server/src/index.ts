@@ -247,7 +247,11 @@ wss.on("connection", (ws) => {
           const ctx = store.get(msg.ctxId);
           if (!ctx) break;
           runner.abort(msg.ctxId);
-          runner.disposeContext(msg.ctxId);
+          // WP-C/M4 (delete-race): дожидаемся закрытия сессий контекста (abort+dispose)
+          // ПЕРЕД rmSync каталога — иначе in-flight стрим мог бы пересоздать
+          // contexts/<id>/messages.jsonl. Дополнительный страж: appendMessage
+          // ContextStore пропускает сообщения удалённых контекстов.
+          await runner.disposeContext(msg.ctxId);
           store.delete(msg.ctxId);
           broadcast({ type: "context_deleted", ctxId: msg.ctxId });
           break;

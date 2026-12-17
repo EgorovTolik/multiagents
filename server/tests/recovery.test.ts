@@ -261,7 +261,7 @@ function makeManagerDeps(cfg: RecoveryConfigService): ManagerDeps {
   const smStub = { getSessionByCtxAndAgent: () => ({ abort }) } as any;
   const activeByCtx = new Map<string, string>();
   const engine = new RecoveryEngine(cfg);
-  const manager = new RecoveryManager(registryStub, storeStub, smStub, engine, activeByCtx, cfg, (m) => events.push(m));
+  const manager = new RecoveryManager(registryStub, storeStub, smStub, engine, activeByCtx, cfg, (m) => events.push(m), (id) => `/tmp/recovery-ctx-${id}`);
   return { manager, config: cfg, activeByCtx, events, abort, appendMessage };
 }
 
@@ -334,6 +334,39 @@ describe("RecoveryManager watchdog (WP-5/H4)", () => {
     expect((manager as any).lastEventByCtx.has("c1")).toBe(true);
     manager.clearActivity("c1");
     expect((manager as any).lastEventByCtx.has("c1")).toBe(false);
+  });
+
+  // ——— WP-C/M3: отклонение watchdog-abort не должно становиться unhandled rejection ———
+
+  test("watchdog: отклонение session.abort логируется, без unhandled rejection", async () => {
+    const rejections: unknown[] = [];
+    const onRejection = (r: unknown) => { rejections.push(r); };
+    process.on("unhandledRejection", onRejection);
+    try {
+      const { manager, activeByCtx, config } = deps;
+      const abortRej = vi.fn(async () => { throw new Error("abort boom"); });
+      const smStub = { getSessionByCtxAndAgent: () => ({ abort: abortRej }) } as any;
+      const mgr = new RecoveryManager(
+        { get: () => undefined } as any,
+        { appendMessage: vi.fn(), readMessages: () => [] } as any,
+        smStub,
+        new RecoveryEngine(config),
+        activeByCtx,
+        config,
+        () => {},
+        (id) => `/tmp/recovery-ctx-${id}`,
+      );
+      activeByCtx.set("c9", "bot");
+      (mgr as any).lastEventByCtx.set("c9", Date.now() - 600_000);
+      mgr.checkStalledSessions();
+      expect(abortRej).toHaveBeenCalledTimes(1);
+      // Отклонение промиса оседает на .catch в watchdog — процесса не роняет.
+      // (fake timers включены — микрозадачи флашим через advanceTimersByTimeAsync)
+      await vi.advanceTimersByTimeAsync(0);
+      expect(rejections).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onRejection);
+    }
   });
 });
 

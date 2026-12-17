@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import express from 'express';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -73,7 +74,8 @@ describe('GET /api/plans/:planId', () => {
   });
 
   it('404 для несуществующего плана при валидном ctxId', async () => {
-    const res = await fetch(`${handle.baseUrl}/api/plans/no-such-id?ctxId=${VALID_CTX}`);
+    // WP-A: planId валидируется по UUID-формату — берём валидный, но несуществующий
+    const res = await fetch(`${handle.baseUrl}/api/plans/${randomUUID()}?ctxId=${VALID_CTX}`);
     expect(res.status).toBe(404);
   });
 
@@ -193,5 +195,48 @@ describe('GET /api/contexts/:ctxId/active-plan', () => {
     const res = await fetch(`${handle.baseUrl}/api/contexts/${VALID_CTX}/active-plan`);
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ planId: null });
+  });
+});
+describe('WP-A: валидация planId / IDOR через %2F', () => {
+  const OTHER_CTX = '11223344'; // валидный hex, но не в стубе store
+
+  it('400 на traversal planId (%2F-декод)', async () => {
+    const res = await fetch(
+      `${handle.baseUrl}/api/plans/${encodeURIComponent('../otherctx/plans/x')}?ctxId=${VALID_CTX}`,
+    );
+    expect(res.status).toBe(400);
+    const body = await res.json();
+    expect(body.error).toMatch(/ID плана/);
+  });
+
+  it('400 на planId не-UUID формата', async () => {
+    const res = await fetch(`${handle.baseUrl}/api/plans/not-a-uuid?ctxId=${VALID_CTX}`);
+    expect(res.status).toBe(400);
+  });
+
+  it('IDOR: ../../<чужой-ctx>/plans/<uuid> не читает чужой план', async () => {
+    const victimPlan = await planService.createPlan(OTHER_CTX, { title: 'Чужой план', createdBy: 'u' });
+
+    // Атака: сырой planId с %2F-декодом, ctxId атакующего валиден
+    const attackId = encodeURIComponent(`../../${OTHER_CTX}/plans/${victimPlan.id}`);
+    const res = await fetch(`${handle.baseUrl}/api/plans/${attackId}?ctxId=${VALID_CTX}`);
+    expect(res.status).toBe(400);
+    // План жертвы не утёк в ответе
+    const text = await res.text();
+    expect(text).not.toContain('Чужой план');
+
+    // Санити: легитимный запрос к плану жертвы работает
+    const legit = await fetch(`${handle.baseUrl}/api/plans/${victimPlan.id}?ctxId=${OTHER_CTX}`);
+    expect(legit.status).toBe(200);
+    const body = await legit.json();
+    expect(body.title).toBe('Чужой план');
+  });
+
+  it('PUT /api/plans/:planId — 400 на битый planId', async () => {
+    const res = await fetch(
+      `${handle.baseUrl}/api/plans/${encodeURIComponent('../../etc/passwd')}?ctxId=${VALID_CTX}`,
+      { method: 'PUT' },
+    );
+    expect(res.status).toBe(400);
   });
 });

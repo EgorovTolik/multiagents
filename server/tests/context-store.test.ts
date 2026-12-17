@@ -101,4 +101,85 @@ describe('ContextStore', () => {
     const retrieved = store.get(meta.id);
     expect(retrieved).toBeUndefined();
   });
+
+  // ——— WP-C: delete-race guard, битые jsonl-строки, коллизия id, атомарный save ———
+
+  describe('delete-race guard (WP-C/M4)', () => {
+    it('appendMessage после удаления контекста не пересоздаёт осиротевший каталог', () => {
+      const meta = store.create('Race');
+      store.appendMessage(meta.id, { role: 'user', text: 'до удаления', ts: Date.now() });
+      store.delete(meta.id);
+
+      // Стрим удалённого контекста ещё жив и пытается дописать сообщение
+      store.appendMessage(meta.id, { role: 'assistant', agentId: 'a', text: 'после удаления', ts: Date.now() });
+
+      // Каталог НЕ должен быть recreated (осиротевший messages.jsonl невозможен)
+      expect(fs.existsSync(store.dir(meta.id))).toBe(false);
+      // И нормальная запись в живой контекст продолжает работать
+      const other = store.create('Живой');
+      store.appendMessage(other.id, { role: 'user', text: 'ok', ts: Date.now() });
+      expect(store.readMessages(other.id)).toHaveLength(1);
+    });
+  });
+
+  describe('truncateHistory — толерантность к битым строкам (WP-C/M6)', () => {
+    it('битая jsonl-строка фильтруется, обрезка работает частично', () => {
+      const meta = store.create('Corrupt');
+      store.appendMessage(meta.id, { role: 'user', text: 'm0', ts: 1 });
+      store.appendMessage(meta.id, { role: 'user', text: 'm1', ts: 2 });
+      // Повреждаем файл: между строками — мусор без JSON
+      const p = path.join(store.dir(meta.id), 'messages.jsonl');
+      fs.writeFileSync(p, '{"role":"user","text":"m0","ts":1}\nНЕ-JSON\n{"role":"user","text":"m2","ts":3}\n', 'utf8');
+
+      // Раньше здесь был TypeError → 500
+      let remaining: Message[];
+      expect(() => { remaining = store.truncateHistory(meta.id, 5); }).not.toThrow();
+      expect(remaining).toHaveLength(2); // m0 + m2, битая отфильтрована
+      const reread = store.readMessages(meta.id);
+      expect(reread.map((m) => m.text)).toEqual(['m0', 'm2']);
+    });
+  });
+
+  describe('коллизия id контекста (WP-C/L5)', () => {
+    it("create() не перезаписывает занятый id, а выделяет свободный", () => {
+      const first = store.create('Первый');
+      // Детерминированный сценарий: первая проверка занятости отдаёт «занято» —
+      // allocateCtxId должен повторить генерацию и отдать свободный id.
+      const realTaken = (store as any).isCtxIdTaken.bind(store);
+      let calls = 0;
+      (store as any).isCtxIdTaken = (id: string) => {
+        calls++;
+        return calls === 1 ? true : realTaken(id);
+      };
+
+      const second = store.create('Второй');
+
+      // Попытка коллизии была — id ушёл на повторную генерацию
+      expect(calls).toBeGreaterThanOrEqual(2);
+      expect(second.id).not.toBe(first.id);
+      // Первый контекст цел — каталог и данные не перезаписаны
+      expect(fs.existsSync(store.dir(first.id))).toBe(true);
+      expect(store.get(first.id)?.name).toBe('Первый');
+      expect(store.get(second.id)?.name).toBe('Второй');
+    });
+
+    it('каталог существовавшего контекста помечается занятым', () => {
+      const meta = store.create('Свободный');
+      expect((store as any).isCtxIdTaken(meta.id)).toBe(true);
+    });
+  });
+
+  describe('атомарный save (WP-C)', () => {
+    it('save пишет валидный context.json и не оставляет tmp-мусора', () => {
+      const meta = store.create('Atomic');
+      meta.name = 'Новое имя';
+      store.save(meta);
+      const dir = store.dir(meta.id);
+      const raw = fs.readFileSync(path.join(dir, 'context.json'), 'utf8');
+      expect(JSON.parse(raw).name).toBe('Новое имя');
+      // Точный rename: .tmp файлов в каталоге контекста не осталось
+      const leftovers = fs.readdirSync(dir).filter((f) => f.endsWith('.tmp'));
+      expect(leftovers).toEqual([]);
+    });
+  });
 });

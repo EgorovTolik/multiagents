@@ -24,6 +24,12 @@ const logger = createLogger("sessions");
  */
 export class AgentSessionManager {
   private sessions = new Map<string, AgentSession>();
+  /**
+   * In-flight promise-кэш создания сессий (check-then-act race):
+   * параллельные getSession для одного ключа ждут одно и то же создание,
+   * а не плодят две сессии (первая утекла бы).
+   */
+  private inflightCreations = new Map<string, Promise<AgentSession>>();
   private pendingThinking = new Map<string, string>();
   private pendingText = new Map<string, string>();
   private msgIdCounter = new Map<string, number>();
@@ -32,7 +38,8 @@ export class AgentSessionManager {
   constructor(
     private ctxStore: ContextStore,
     private getCtxDir: (ctxId: string) => string,
-    private modelRuntime: ModelRuntimeInstance | null,
+    /** Геттер (не значение!): modelRuntime в runner создаётся в init() позже конструктора. */
+    private getModelRuntime: () => ModelRuntimeInstance | null,
     private resolveModel: (id?: string) => PiModel | undefined,
     private ensureModelRegistered: (runtime: ModelRuntimeInstance | null, spec: string) => Promise<boolean>,
     private buildTools: typeof buildAgentTools,
@@ -54,7 +61,33 @@ export class AgentSessionManager {
     defaultDisabledToolNames: () => Promise<string[]>,
   ): Promise<AgentSession> {
     const key = this.key(ctxId, agentId);
-    if (this.sessions.has(key)) return this.sessions.get(key)!;
+    const existing = this.sessions.get(key);
+    if (existing) return existing;
+    // Проверка in-flight создания: два параллельных вызова для одного ключа
+    // ждут одну сессию, а не создают две (check-then-act race).
+    const inflight = this.inflightCreations.get(key);
+    if (inflight) return inflight;
+    const creation = this.createSession(ctxId, agentId, def, emit, sharedDir, agentsDir, maxHandoffs, defaultDisabledToolNames)
+      .finally(() => {
+        // Чистим запись только если она всё ещё наша.
+        if (this.inflightCreations.get(key) === creation) this.inflightCreations.delete(key);
+      });
+    this.inflightCreations.set(key, creation);
+    return creation;
+  }
+
+  /** Фактическое создание сессии pi SDK (вынесено из getSession ради promise-кэша). */
+  private async createSession(
+    ctxId: string,
+    agentId: string,
+    def: AgentDef,
+    emit: (msg: ServerToClientMessage) => void,
+    sharedDir: string,
+    agentsDir: string,
+    maxHandoffs: number,
+    defaultDisabledToolNames: () => Promise<string[]>,
+  ): Promise<AgentSession> {
+    const key = this.key(ctxId, agentId);
 
     const ctxDir = this.getCtxDir(ctxId);
     let excludeTools = def.disabledTools ?? [];
@@ -77,7 +110,7 @@ export class AgentSessionManager {
 
     let model = this.resolveModel(def.model);
     if (def.model && !model) {
-      await this.ensureModelRegistered(this.modelRuntime, def.model);
+      await this.ensureModelRegistered(this.getModelRuntime(), def.model);
       model = this.resolveModel(def.model);
     }
 

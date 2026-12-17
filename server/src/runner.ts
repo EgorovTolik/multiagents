@@ -109,11 +109,16 @@ export class AgentRunner {
       getCtxDir: (ctxId) => this.getCtxDir(ctxId),
       storeAppendMessage: (ctxId, msg) => this.store.appendMessage(ctxId, msg),
       emit: this.emit,
+      // WP-C/L4: flush остатков изображений эмитит assistant_end с реальным msgId стрима.
+      getMsgId: (ctxId, agentId) => this.sessionManager.getMsgId(ctxId, agentId),
     });
     this.sessionManager = new AgentSessionManager(
       this.store,
       (ctxId) => this.getCtxDir(ctxId),
-      this.modelRuntime!,
+      // WP-C/H2: геттер, а не значение — modelRuntime создаётся в init() позже
+      // конструктора; значение-значение навсегда зафиксировало бы null и
+      // ensureModelRegistered в session-manager всегда молча промахивался.
+      () => this.modelRuntime,
       (id?: string) => this.resolveModel(id),
       (runtime, spec) => this.providerRegistry.ensureModelRegistered(runtime, spec),
       buildAgentTools,
@@ -139,6 +144,8 @@ export class AgentRunner {
       this.activeByCtx,
       this.recoveryConfig,
       this.emit,
+      // WP-C/M1: реальный каталог контекста для recovery-промптов вместо "".
+      (ctxId) => this.getCtxDir(ctxId),
     );
   }
 
@@ -189,6 +196,8 @@ export class AgentRunner {
     void this.sessionManager.closeContext(ctxId, true);
     // WP-5/H4-H5: запись watchdog-активности контекста больше не нужна.
     this.recoveryManager.clearActivity(ctxId);
+    // WP-C/L11: чистим и своё пер-стримовое состояние runner'а.
+    this.clearStreamState(ctxId);
     const ctx = this.store.get(ctxId);
     if (ctx?.deliveredSkills) {
       ctx.deliveredSkills = {};
@@ -196,23 +205,45 @@ export class AgentRunner {
     }
   }
 
-  disposeContext(ctxId: string) {
+  disposeContext(ctxId: string): Promise<void> {
     // Close only sessions of this context (ключи "ctxId/agentId").
-    void this.sessionManager.closeContext(ctxId);
+    const closing = this.sessionManager.closeContext(ctxId);
     this.recoveryManager.clearActivity(ctxId);
+    // WP-C/L11: чистим pendingStartMsgIds наравне с картами session-manager.
+    this.clearStreamState(ctxId);
+    // WP-C/M4: промис закрытия сессий — вызывающий (delete_context) может
+    // дождаться закрытия перед rmSync каталога контекста.
+    return closing;
+  }
+
+  /** Удалить пер-стримовое состояние runner'а всех агентов контекста (WP-C/L11). */
+  private clearStreamState(ctxId: string) {
+    const prefix = `${ctxId}|`;
+    for (const key of [...this.pendingStartMsgIds.keys()]) {
+      if (key.startsWith(prefix)) this.pendingStartMsgIds.delete(key);
+    }
   }
 
   abort(ctxId: string) {
+    // WP-C/H3: чистим глобальную очередь и отменяем ран, стоящий в очереди
+    // мьютекса агента, — иначе no-op abort оставлял бы отменённые сообщения к
+    // исполнению, а после resolve() ран продолжил бы prompt.
+    const dropped = this.queue.dropForCtx(ctxId);
+    if (dropped > 0) this.emitQueued(ctxId);
+    this.mutexManager.cancelContextWaiters(ctxId);
     const agentId = this.activeByCtx.get(ctxId);
     if (!agentId) return;
     const ctx = this.store.get(ctxId);
     if (ctx) {
+      // WP-C/L3: handoff_cancelled эмитим только если отменяли РЕАЛЬНЫЙ pendingHandoff —
+      // ложное событие без него сбивало клиентское состояние.
+      const hadPendingHandoff = !!ctx.pendingHandoff;
       ctx.pendingHandoff = undefined;
       ctx.aborted = true;
       ctx.inChain = false;
       ctx.recoveryCount = 0;
       this.store.save(ctx);
-      this.emit({ type: "handoff_cancelled", ctxId });
+      if (hadPendingHandoff) this.emit({ type: "handoff_cancelled", ctxId });
       const sysMsg: Message = { role: "system", text: "⏹ Остановлено пользователем", ts: Date.now() };
       this.store.appendMessage(ctxId, sysMsg);
       this.emit({ type: "message", ctxId, message: sysMsg });
@@ -360,7 +391,27 @@ export class AgentRunner {
     }
 
     this.activeByCtx.set(ctxId, agentId);
-    await this.mutexManager.acquireAgent(agentId, ctxId);
+    const owned = await this.mutexManager.acquireAgent(agentId, ctxId);
+    // WP-C/H3: waiter отменён (abort/delete_context во время ожидания мьютекса) —
+    // выходим ДО prompt и НЕ освобождаем мьютекс: владение осталось у другого
+    // контекста, а cancelContextWaiters убрало нас из очереди.
+    if (!owned) {
+      logger.info(`[ctxId:${ctxId}] ран отменён в очереди мьютекса агента ${agentId} — выхожу до prompt`);
+      this.activeByCtx.delete(ctxId);
+      this.dispatchQueue();
+      return;
+    }
+    // Контекст мог быть удалён или помечен aborted, пока ран ждал мьютекс
+    // (acquire успел завершиться раньше отмены).
+    const ctxAfterWait = this.store.get(ctxId);
+    if (!ctxAfterWait || ctxAfterWait.aborted) {
+      logger.info(`[ctxId:${ctxId}] контекст удалён/отменён во время ожидания мьютекса — выхожу до prompt`);
+      // Владение мьютексом уже наше — его обязаны освободить (finally не будет вызван).
+      this.mutexManager.releaseAgent(agentId);
+      this.activeByCtx.delete(ctxId);
+      this.dispatchQueue();
+      return;
+    }
     // WP-5/H4: baseline watchdog-активности при старте рана — свеженачатая или
     // только что снявшаяся с мьютекса сессия не может быть abort'нута по метке
     // давней активности previous рана того же контекста.

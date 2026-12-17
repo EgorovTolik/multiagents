@@ -42,4 +42,15 @@ export class QueueManager {
     const [task] = this.queue.splice(index, 1);
     return task;
   }
+
+  /**
+   * Удалить все задачи контекста из очереди (abort / delete_context) — иначе
+   * отменённые сообщения исполнятся позже. FIFO-порядок остальных задач
+   * сохраняется. Возвращает число удалённых задач.
+   */
+  dropForCtx(ctxId: string): number {
+    const before = this.queue.length;
+    this.queue = this.queue.filter((q) => q.ctxId !== ctxId);
+    return before - this.queue.length;
+  }
 }

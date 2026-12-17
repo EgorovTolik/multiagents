@@ -106,4 +106,51 @@ describe('MutexManager', () => {
     await p3;
     expect(ctx3Resolved).toBe(true);
   });
+
+  // ——— WP-C/H3: отмена waiter'ов контекста (abort/delete_context) ———
+
+  describe('cancelContextWaiters (WP-C/H3)', () => {
+    it('отменённый waiter резолвится false и не получает владение', async () => {
+      await mutex.acquireAgent('agent-1', 'ctx-1');
+
+      const p2 = mutex.acquireAgent('agent-1', 'ctx-2');
+      const p3 = mutex.acquireAgent('agent-1', 'ctx-3');
+      await Promise.resolve(); // пуш waiter'ов синхронный, но подстразуемся
+
+      expect(mutex.cancelContextWaiters('ctx-2')).toBe(true);
+      // ctx-2 вышел из очереди до старта работы; владение — не его
+      await expect(p2).resolves.toBe(false);
+      expect(mutex.getAcquiredAgents().get('agent-1')).toBe('ctx-1');
+
+      // ctx-3 не задет и получает владение при освобождении
+      await mutex.releaseAgent('agent-1');
+      await expect(p3).resolves.toBe(true);
+      expect(mutex.getAcquiredAgents().get('agent-1')).toBe('ctx-3');
+    });
+
+    it("отменяет waiter'ы контекста во всех очередях агентов", async () => {
+      await mutex.acquireAgent('agent-1', 'ctx-x');
+      await mutex.acquireAgent('agent-2', 'ctx-y');
+      const p1 = mutex.acquireAgent('agent-1', 'ctx-target');
+      const p2 = mutex.acquireAgent('agent-2', 'ctx-target');
+
+      expect(mutex.cancelContextWaiters('ctx-target')).toBe(true);
+      await expect(p1).resolves.toBe(false);
+      await expect(p2).resolves.toBe(false);
+      // Оба агента по-прежнему заняты своими исходными контекстами
+      expect(mutex.getAcquiredAgents().get('agent-1')).toBe('ctx-x');
+      expect(mutex.getAcquiredAgents().get('agent-2')).toBe('ctx-y');
+    });
+
+    it("возвращает false, если waiter'ов контекста нет", async () => {
+      await mutex.acquireAgent('agent-1', 'ctx-1');
+      expect(mutex.cancelContextWaiters('ctx-none')).toBe(false);
+      // Повторная отмена идемпотентна
+      expect(mutex.cancelContextWaiters('ctx-none')).toBe(false);
+    });
+
+    it('acquire без ожидания возвращает true (владение сразу)', async () => {
+      await expect(mutex.acquireAgent('agent-1', 'ctx-1')).resolves.toBe(true);
+    });
+  });
 });

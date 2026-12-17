@@ -21,7 +21,15 @@ export function createSkillsRouter(skillRegistry: SkillRegistry, broadcast: (msg
 
   // Детали навыка
   router.get("/api/skills/:id/detail", (req, res) => {
-    const sk = skillRegistry.get(String(req.params.id ?? ""));
+    let sk;
+    try {
+      sk = skillRegistry.get(String(req.params.id ?? ""));
+    } catch (e) {
+      // WP-A: невалидный id (traversal и т.п.) — 400, а не HTML 500 от Express
+      const err = toErrorObject(e);
+      res.status(err.code === "VALIDATION_ERROR" ? 400 : 500).json(err);
+      return;
+    }
     if (!sk) {
       res.status(404).json(notFoundError("Навык не найден"));
       return;
@@ -55,12 +63,12 @@ export function createSkillsRouter(skillRegistry: SkillRegistry, broadcast: (msg
   // Обновление навыка
   router.put("/api/skills/:id", (req, res) => {
     const id = String(req.params.id ?? "");
-    if (!skillRegistry.get(id)) {
-      res.status(404).json(notFoundError("Навык не найден"));
-      return;
-    }
-
     try {
+      if (!skillRegistry.get(id)) {
+        res.status(404).json(notFoundError("Навык не найден"));
+        return;
+      }
+
       const skillBody = req.body as unknown as SkillBody;
       const { name, description, autoApply, body, files } = skillBody ?? {};
       if (!name?.trim()) throw validationError("Укажите название навыка");
@@ -84,14 +92,19 @@ export function createSkillsRouter(skillRegistry: SkillRegistry, broadcast: (msg
   // Удаление навыка
   router.delete("/api/skills/:id", (req, res) => {
     const id = String(req.params.id ?? "");
-    if (!skillRegistry.get(id)) {
-      res.status(404).json(notFoundError("Навык не найден"));
-      return;
-    }
+    try {
+      if (!skillRegistry.get(id)) {
+        res.status(404).json(notFoundError("Навык не найден"));
+        return;
+      }
 
-    skillRegistry.delete(id);
-    broadcast({ type: "skills", skills: skillRegistry.list() });
-    res.json({ ok: true });
+      skillRegistry.delete(id);
+      broadcast({ type: "skills", skills: skillRegistry.list() });
+      res.json({ ok: true });
+    } catch (e) {
+      const err = toErrorObject(e);
+      res.status(err.code === "VALIDATION_ERROR" ? 400 : 500).json(err);
+    }
   });
 
   return router;

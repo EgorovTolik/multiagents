@@ -14,6 +14,8 @@ interface ImageManagerOptions {
   getCtxDir: (ctxId: string) => string;
   storeAppendMessage: (ctxId: string, msg: Message) => void;
   emit: (msg: ServerToClientMessage) => void;
+  /** Текущий msgId стрима агента (WP-C/L4): flush не должен эмитить msgId:0. */
+  getMsgId?: (ctxId: string, agentId: string) => number;
 }
 
 /** Блок содержимого результата инструмента (pi SDK типизирует ToolExecutionEndEvent.result как any). */
@@ -69,7 +71,10 @@ export class ImageManager {
     this.pendingImages.delete(key);
     const msg: Message = { role: "assistant", agentId, text: imgs.join("\n"), ts: Date.now() };
     this.options.storeAppendMessage(ctxId, msg);
-    this.options.emit({ type: "assistant_end", ctxId, agentId, msgId: 0, text: msg.text });
+    // WP-C/L4: прокидываем реальный msgId стрима вместо захардкоженного 0 —
+    // клиентская дедупликация по msgId больше не скашивается.
+    const msgId = this.options.getMsgId?.(ctxId, agentId) ?? 0;
+    this.options.emit({ type: "assistant_end", ctxId, agentId, msgId, text: msg.text });
   }
 
   /** Добавить накопленные изображения для агента. */

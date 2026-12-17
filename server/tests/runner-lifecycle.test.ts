@@ -366,4 +366,95 @@ describe("AgentRunner lifecycle (WP-4)", () => {
       expect(rejections).toEqual([]);
     });
   });
+
+  // ——— WP-C/H3+L3+L11: abort через очереди мьютекса/QueueManager, ложный handoff_cancelled, чистка стрим-состояния ———
+
+  describe("abort: waiter очереди мьютекса и чистка состояния (WP-C)", () => {
+    test("abort во время ожидания мьютекса: ран выходит до prompt, очередь дропнута, чужой лок цел", async () => {
+      const runner = buildRunner();
+      const c1 = makeCtx("первый");
+      const c2 = makeCtx("второй");
+
+      let releaseC1!: () => void;
+      const sessions = stubGetSession(runner, (ctxId) =>
+        makeFakeSession(ctxId === c1.id
+          ? () => new Promise<void>((resolve) => { releaseC1 = resolve; })
+          : undefined),
+      );
+      const mutex = (runner as any).mutexManager;
+      const queue = (runner as any).queue;
+
+      // c1 занимает агента bot; c2 встаёт в очередь мьютекса агента
+      await runner.handleMessage(c1.id, "занял бота");
+      await runner.handleMessage(c2.id, "ждёт бота");
+      await vi.waitFor(() => expect(mutex.getAcquiredAgents().get("bot")).toBe(c1.id));
+      await vi.waitFor(() =>
+        expect(events.some((e) => e.type === "chain_waiting" && (e as any).ctxId === c2.id)).toBe(true),
+      );
+      // Сообщения c2 в это время уходят в QueueManager (контекст активен)
+      await runner.handleMessage(c2.id, "ещё одно сообщение");
+      expect(queue.countForCtx(c2.id)).toBe(1);
+
+      runner.abort(c2.id);
+
+      // Очередь c2 дропнута, клиент уведомлён count=0
+      expect(queue.countForCtx(c2.id)).toBe(0);
+      expect(events.some((e) => e.type === "queued" && (e as any).ctxId === c2.id && (e as any).count === 0)).toBe(true);
+      // Waiter отменён — освобождаем бота за c1
+      releaseC1!();
+      await vi.waitFor(() => expect(runner.getActiveAgent(c2.id)).toBeUndefined());
+      // c2 не запущил prompt (guard вышел до getSession) и не оставил висящего владения
+      expect(sessions.has(c2.id)).toBe(false);
+      expect(events.some((e) => e.type === "run_start" && (e as any).ctxId === c2.id)).toBe(false);
+      expect(runner.hasQueued()).toBe(false);
+      await vi.waitFor(() => expect(mutex.getAcquiredAgents().size).toBe(0));
+
+      expect(rejections).toEqual([]);
+    });
+
+    test("L3: handoff_cancelled эмитится только при реальном pendingHandoff", async () => {
+      const runner = buildRunner();
+      const c1 = makeCtx("чат");
+      let release!: () => void;
+      stubGetSession(runner, () => makeFakeSession(() => new Promise<void>((resolve) => { release = resolve; })));
+
+      await runner.handleMessage(c1.id, "привет");
+      await vi.waitFor(() => expect(typeof release).toBe("function"));
+
+      // Без pendingHandoff — ложного события быть не должно
+      runner.abort(c1.id);
+      expect(events.some((e) => e.type === "handoff_cancelled")).toBe(false);
+      expect(store.readMessages(c1.id).some((m) => m.role === "system" && m.text.includes("Остановлено"))).toBe(true);
+
+      // С pendingHandoff — событие эмитится
+      release!();
+      await vi.waitFor(() => expect(runner.getActiveAgent(c1.id)).toBeUndefined());
+      const ctx2 = store.get(c1.id)!;
+      ctx2.pendingHandoff = { from: "a", to: "bot", reason: "r", ts: Date.now() };
+      store.save(ctx2);
+      (runner as any).activeByCtx.set(c1.id, "bot"); // имитация активного рана
+      runner.abort(c1.id);
+      expect(events.filter((e) => e.type === "handoff_cancelled")).toHaveLength(1);
+
+      expect(rejections).toEqual([]);
+    });
+
+    test("L11: disposeContext/invalidateContext чистят pendingStartMsgIds только своего контекста", async () => {
+      const runner = buildRunner();
+      const c1 = makeCtx("один");
+      const c2 = makeCtx("два");
+      const pending = (runner as any).pendingStartMsgIds as Map<string, unknown>;
+      pending.set(`${c1.id}|bot`, { msgId: 1, emitted: true });
+      pending.set(`${c2.id}|bot`, { msgId: 2, emitted: false });
+
+      runner.disposeContext(c1.id);
+      expect(pending.has(`${c1.id}|bot`)).toBe(false);
+      expect(pending.has(`${c2.id}|bot`)).toBe(true);
+
+      runner.invalidateContext(c2.id);
+      expect(pending.has(`${c2.id}|bot`)).toBe(false);
+
+      expect(rejections).toEqual([]);
+    });
+  });
 });

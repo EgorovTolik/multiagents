@@ -88,4 +88,31 @@ describe('QueueManager', () => {
     expect(queue.findNextAvailable(new Map())).toBe(-1);
     expect(queue.pop(0)).toBeUndefined();
   });
+
+  // ——— WP-C/H3: drop задач контекста при abort/delete_context ———
+
+  it('dropForCtx удаляет все задачи контекста и сохраняет FIFO остальных', () => {
+    queue.push('ctx-1', 'A');
+    queue.push('ctx-2', 'B');
+    queue.push('ctx-1', 'C');
+    queue.push('ctx-3', 'D');
+
+    const dropped = queue.dropForCtx('ctx-1');
+    expect(dropped).toBe(2);
+    expect(queue.countForCtx('ctx-1')).toBe(0);
+    // Порядок B → D сохранён, чужие задачи не тронуты
+    const remaining = [
+      queue.pop(0),
+      queue.pop(0),
+    ];
+    expect(remaining.map((t) => t?.text)).toEqual(['B', 'D']);
+    expect(queue.hasQueued()).toBe(false);
+  });
+
+  it("dropForCtx для неизвестного контекста — no-op", async () => {
+    queue.push('ctx-1', 'A');
+    expect(queue.dropForCtx('ctx-none')).toBe(0);
+    expect(queue.hasQueued()).toBe(true);
+    expect(queue.pop(0)?.text).toBe('A');
+  });
 });

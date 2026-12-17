@@ -1,6 +1,18 @@
 import { Router } from "express";
+import path from "node:path";
 import type { AgentRunner } from "../runner";
 import { isValidCtxId } from "../context-store";
+
+/**
+ * Формат ID плана: UUID (randomUUID() в planmanager.createPlan).
+ * WP-A: Express декодирует %2F в :planId — без валидации format-чека
+ * `..%2f..%2fotherctx%2fplans%2fx` читал план чужого контекста (IDOR).
+ */
+const PLAN_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function isValidPlanId(value: unknown): value is string {
+  return typeof value === "string" && PLAN_ID_PATTERN.test(value);
+}
 
 export function createPlansRouter(runner: AgentRunner) {
   const router = Router();
@@ -18,6 +30,17 @@ export function createPlansRouter(runner: AgentRunner) {
       }
       if (!isValidCtxId(ctxId)) {
         res.status(400).json({ error: "Некорректный ID контекста" });
+        return;
+      }
+      if (!isValidPlanId(targetPlanId)) {
+        res.status(400).json({ error: "Некорректный ID плана" });
+        return;
+      }
+      // WP-A: containment — файл плана должен лежать строго внутри plansDir
+      // контекста (UUID-формат уже исключает /, . и \\; проверка — явный второй рубеж).
+      const plansDir = path.resolve(planService.getManager().plansDirFor(ctxId));
+      if (!path.resolve(plansDir, `${targetPlanId}.json`).startsWith(plansDir + path.sep)) {
+        res.status(400).json({ error: "Некорректный ID плана" });
         return;
       }
       const plan = await planService.loadPlan(ctxId, targetPlanId);
@@ -61,6 +84,11 @@ export function createPlansRouter(runner: AgentRunner) {
       }
       if (!isValidCtxId(ctxId)) {
         res.status(400).json({ error: "Некорректный ID контекста" });
+        return;
+      }
+      // WP-A: та же валидация planId, что и в GET (endpoint пока no-op — доделывается в WP-D)
+      if (!isValidPlanId(String(req.params.planId ?? ""))) {
+        res.status(400).json({ error: "Некорректный ID плана" });
         return;
       }
       res.json({ success: true });

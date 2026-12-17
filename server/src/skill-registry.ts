@@ -18,6 +18,18 @@ export interface SkillDef {
   files?: SkillFileEntry[];
 }
 
+/**
+ * Ошибка невалидного id навыка. code совпадает с классификацией error-types
+ * (VALIDATION_ERROR), чтобы toErrorObject() в роутере отдавал 400, а не HTML 500.
+ */
+function invalidSkillIdError(id: unknown): Error & { code: string } {
+  const err = new Error(
+    `Некорректный ID навыка: только строчные a-z, цифры, _ и дефис; начинается с буквы или цифры (получено: "${String(id).slice(0, 64)}")`,
+  ) as Error & { code: string };
+  err.code = "VALIDATION_ERROR";
+  return err;
+}
+
 export interface SkillParams {
   name: string;
   description: string;
@@ -67,9 +79,23 @@ export class SkillRegistry {
     }
   }
 
+  /**
+   * Директория навыка: формат-чек id + containment относительно skillsDir
+   * (эталон — ContextStore.resolveInside в context-store.ts): разрешённый путь
+   * должен лежать строго внутри skillsDir. WP-A: все публичные методы, строящие
+   * путь из id, идут через этот хелпер (id приходит из URL/тулов — возможен traversal).
+   */
+  private resolveSkillDir(id: string): string {
+    if (!SkillRegistry.isValidId(id)) throw invalidSkillIdError(id);
+    const baseDir = path.resolve(this.skillsDir);
+    const resolved = path.resolve(baseDir, id);
+    if (resolved === baseDir || !resolved.startsWith(baseDir + path.sep)) throw invalidSkillIdError(id);
+    return resolved;
+  }
+
   /** Получить навык, перечитывая данные с диска (актуальное тело SKILL.md и files/). */
   get(id: string): SkillDef | undefined {
-    const dir = path.join(this.skillsDir, id);
+    const dir = this.resolveSkillDir(id);
     const bodyPath = path.join(dir, "SKILL.md");
     if (!fs.existsSync(bodyPath)) return this.skills.get(id); // fallback кэш
     const cfgPath = path.join(dir, "config.json");
@@ -109,9 +135,7 @@ export class SkillRegistry {
   }
 
   create(id: string, params: SkillParams): SkillDef {
-    if (!SkillRegistry.isValidId(id)) {
-      throw new Error("ID навыка: только строчные a-z, цифры, _ и дефис; начинается с буквы или цифры");
-    }
+    if (!SkillRegistry.isValidId(id)) throw invalidSkillIdError(id);
     if (this.skills.has(id)) {
       throw new Error(`Навык "${id}" уже существует`);
     }
@@ -123,6 +147,7 @@ export class SkillRegistry {
   }
 
   update(id: string, params: SkillParams): SkillDef {
+    this.resolveSkillDir(id); // WP-A: валидация id до любых операций с ФС
     if (!this.skills.has(id)) {
       throw new Error(`Навык "${id}" не найден`);
     }
@@ -134,7 +159,7 @@ export class SkillRegistry {
   }
 
   delete(id: string): void {
-    const dir = path.join(this.skillsDir, id);
+    const dir = this.resolveSkillDir(id); // WP-A: валидация + containment до rmSync(recursive)
     if (!fs.existsSync(dir)) {
       throw new Error(`Навык "${id}" не найден`);
     }
@@ -143,7 +168,7 @@ export class SkillRegistry {
   }
 
   private writeFiles(id: string, params: SkillParams) {
-    const dir = path.join(this.skillsDir, id);
+    const dir = this.resolveSkillDir(id);
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, "SKILL.md"), params.body ?? "");
     fs.writeFileSync(
@@ -172,9 +197,9 @@ export class SkillRegistry {
 
   /** Обновить только дополнительные файлы навыка. */
   updateFiles(id: string, files?: SkillFileEntry[]): void {
+    const dir = this.resolveSkillDir(id); // WP-A: валидация id + containment
     const def = this.skills.get(id);
     if (!def) throw new Error(`Навык "${id}" не найден`);
-    const dir = path.join(this.skillsDir, id);
     const filesDir = path.join(dir, "files");
     fs.mkdirSync(filesDir, { recursive: true });
 

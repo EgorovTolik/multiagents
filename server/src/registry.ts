@@ -177,12 +177,23 @@ export class AgentRegistry {
 
   /** Удаляет агента с диска и перечитывает реестр. Системных агентов не удаляет. */
   delete(id: string): void {
+    // WP-A: id приходит из URL/тула (makeDeleteAgentTool) и уходит в rmSync(recursive) —
+    // формат-чек (тот же, что в create) + containment относительно agentsDir.
+    if (typeof id !== "string" || !/^[a-z0-9-]+$/.test(id)) {
+      throw new Error(
+        `Некорректный ID агента: только a-z, 0-9 и дефис (получено: "${String(id).slice(0, 64)}")`,
+      );
+    }
     if (AgentRegistry.PROTECTED.has(id)) {
       throw new Error(
         `Агент "${id}" является системным и не может быть удалён — даже по прямой просьбе пользователя.`,
       );
     }
-    const dir = path.join(this.agentsDir, id);
+    const baseDir = path.resolve(this.agentsDir);
+    const dir = path.resolve(baseDir, id);
+    if (dir === baseDir || !dir.startsWith(baseDir + path.sep)) {
+      throw new Error(`Некорректный ID агента: путь выходит за пределы хранилища`);
+    }
     if (!fs.existsSync(dir)) {
       throw new Error(`Агент "${id}" не найден`);
     }

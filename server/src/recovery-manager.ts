@@ -22,6 +22,8 @@ export class RecoveryManager {
     // maxRecoveries/stallTimeoutMs/recoveryMode — изменения из UI применяются live.
     private config: RecoveryConfigService,
     private emit: Emit,
+    /** Прокси реального каталога контекста (runner.getCtxDir): work/training/mistakes. */
+    private getCtxDir: (ctxId: string) => string,
   ) {}
 
   /** Регистрация события активности сессии. */
@@ -57,7 +59,9 @@ export class RecoveryManager {
       this.emit({ type: "error", ctxId, message: err.message, error: err });
       this.lastEventByCtx.set(ctxId, now);
       const session = this.sessionManager.getSessionByCtxAndAgent(ctxId, agentId);
-      void session?.abort();
+      // Как в runner.abort/resetAllSessions: отклонение abort не должно становиться
+      // unhandled rejection (уронит процесс / заспамит unhandledRejection).
+      void session?.abort().catch((e) => logger.error(`[ctxId:${ctxId}] watchdog session.abort failed:`, e));
     }
   }
 
@@ -87,7 +91,9 @@ export class RecoveryManager {
     this.emit({ type: "recovery_started", ctxId, brokenAgent: agentId, attempt: recoveries + 1, maxAttempts: maxRecoveries });
 
     // Сначала проверяем незавершённые задачи — это приоритетнее router_fallback
-    const incomplete = this.recoveryEngine.detectIncompleteTask(ctxId, agentId, task, ctxId);
+    // (WP-C/M2: первый аргумент — каталог контекста, а не ctxId; иначе legacy-fallback
+    // ищет tasks/ относительно cwd сервера и мёртв).
+    const incomplete = this.recoveryEngine.detectIncompleteTask(this.getCtxDir(ctxId), agentId, task, ctxId);
     if (incomplete) {
       logger.info(`${ctxId}/${agentId}: незавершённая задача обнаружена, автоматически возвращаю агенту`);
       this.emit({ type: "recovery_decision", ctxId, decision: "auto_recover_incomplete", targetAgent: agentId, reason: "Задача не завершена (нет result-файла)" });
@@ -114,7 +120,7 @@ export class RecoveryManager {
       this.emit({ type: "recovery_decision", ctxId, decision: "route_to_router", targetAgent: CHAIN_ROUTER_ID, reason: "Цепочка прервалась — разбор маршрута" });
       const handoff: Handoff = { from: agentId, to: CHAIN_ROUTER_ID, reason: "⚠️ Цепочка прервалась — разбор маршрута", context: lastMsg ?? "(агент не оставил завершённого сообщения)", ts: Date.now() };
       ctx.recoveryCount = recoveries + 1;
-      doHandoff(ctxId, ctx, handoff, this.recoveryEngine.buildRouterPrompt(ctx, agentId, task, lastMsg, () => ""));
+      doHandoff(ctxId, ctx, handoff, this.recoveryEngine.buildRouterPrompt(ctx, agentId, task, lastMsg, this.getCtxDir));
       this.emit({ type: "recovery_completed", ctxId, success: true, count: ctx.recoveryCount });
       return true;
     }
