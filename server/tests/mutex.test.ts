@@ -147,6 +147,34 @@ describe('MutexManager', () => {
       expect(mutex.cancelContextWaiters('ctx-none')).toBe(false);
       // Повторная отмена идемпотентна
       expect(mutex.cancelContextWaiters('ctx-none')).toBe(false);
+      // WP-R3d (#27): нечего отменять — событие не эмитится
+      expect(emit).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'agent_wait_cancelled' }));
+    });
+
+    // WP-R3d (#27): отмена waiter'ов эмитит agent_wait_cancelled — иначе UI залипает в chain_waiting
+    it("эмитит agent_wait_cancelled на каждого отменённого waiter'а (#27)", async () => {
+      await mutex.acquireAgent('agent-1', 'ctx-x');
+      await mutex.acquireAgent('agent-2', 'ctx-y');
+      const p1 = mutex.acquireAgent('agent-1', 'ctx-target');
+      const p2 = mutex.acquireAgent('agent-2', 'ctx-target');
+
+      expect(mutex.cancelContextWaiters('ctx-target')).toBe(true);
+      expect(emit).toHaveBeenCalledWith({ type: 'agent_wait_cancelled', ctxId: 'ctx-target', agentId: 'agent-1' });
+      expect(emit).toHaveBeenCalledWith({ type: 'agent_wait_cancelled', ctxId: 'ctx-target', agentId: 'agent-2' });
+      await expect(p1).resolves.toBe(false);
+      await expect(p2).resolves.toBe(false);
+    });
+
+    it('не эмитит agent_wait_cancelled для чужих очередей при отмене (#27)', async () => {
+      await mutex.acquireAgent('agent-1', 'ctx-owner');
+      const p = mutex.acquireAgent('agent-1', 'ctx-victim');
+      emit.mockClear();
+
+      mutex.cancelContextWaiters('ctx-other'); // не тот контекст — waiter жив
+      expect(emit).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'agent_wait_cancelled' }));
+
+      mutex.releaseAgent('agent-1');
+      await expect(p).resolves.toBe(true);
     });
 
     it('acquire без ожидания возвращает true (владение сразу)', async () => {

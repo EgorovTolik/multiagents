@@ -91,6 +91,35 @@ export function createPlansRouter(runner: AgentRunner, broadcast: BroadcastFn = 
     return plan;
   }
 
+  // Валидация ctxId/planId для путей удаления — те же проверки, что у loadValidatedPlan
+  // (формат UUID + containment как второй рубеж). null → ответ уже отправлен.
+  function validatePlanTarget(
+    req: { params: { planId?: string }; query: Record<string, unknown> },
+    res: import("express").Response,
+  ): { ctxId: string; planId: string } | null {
+    const targetPlanId = String(req.params.planId ?? "");
+    const ctxId = String(req.query.ctxId ?? "");
+    if (!ctxId) {
+      sendError(res, validationError("ctxId query parameter required"));
+      return null;
+    }
+    if (!isValidCtxId(ctxId)) {
+      sendError(res, validationError("Некорректный ID контекста"));
+      return null;
+    }
+    if (!isValidPlanId(targetPlanId)) {
+      sendError(res, validationError("Некорректный ID плана"));
+      return null;
+    }
+    // WP-A: containment — файл плана должен лежать строго внутри plansDir контекста.
+    const plansDir = path.resolve(planService.getManager().plansDirFor(ctxId));
+    if (!path.resolve(plansDir, `${targetPlanId}.json`).startsWith(plansDir + path.sep)) {
+      sendError(res, validationError("Некорректный ID плана"));
+      return null;
+    }
+    return { ctxId, planId: targetPlanId };
+  }
+
   // Получить план
   router.get("/api/plans/:planId", async (req, res) => {
     try {
@@ -117,6 +146,45 @@ export function createPlansRouter(runner: AgentRunner, broadcast: BroadcastFn = 
       const plan = await planService.createPlan(ctxId, { title, description, createdBy: createdBy || "user" });
       broadcast({ type: "plan_created", ctxId: String(ctxId), planId: plan.id });
       res.status(201).json({ plan });
+    } catch (e) {
+      sendError(res, e, req);
+    }
+  });
+
+  /**
+   * WP-R3b (#28): удаление плана — REST как явный пользовательский путь удаления
+   * (тул delete_plan остаётся для LLM). Семантика единая с тулом:
+   * PlanService.deletePlan удаляет файл плана с диска (+ .prev) и чистит кэш
+   * менеджера; если активная ссылка контекста указывала на удалённый план —
+   * снимается и сохраняется.
+   *
+   * Broadcast `plan_deleted` эмитится ВСЕГДА при успешном удалении: REST-клиенты
+   * ждут событие синхронизации (раньше тул эмита только когда удалённый план был
+   * активным; событие additive — клиентские обработчики не трогаются).
+   * ctxId — query-параметр (конвенция GET/PUT /api/plans/:planId?ctxId=...).
+   */
+  router.delete("/api/plans/:planId", async (req, res) => {
+    try {
+      const target = validatePlanTarget(req, res);
+      if (!target) return;
+      const { ctxId, planId } = target;
+
+      // ЕДИНАЯ реализация удаления (та же, что у тула delete_plan): файл + .prev + кэш.
+      const removed = await planService.deletePlan(ctxId, planId);
+      if (!removed) {
+        sendError(res, notFoundError("План не найден"));
+        return;
+      }
+
+      // Активная ссылка контекста: если указывала на удалённый план — снимаем и сохраняем.
+      const ctx = store.get(ctxId);
+      if (ctx && store.getActivePlanId(ctx) === planId) {
+        ctx.activePlanId = undefined;
+        store.save(ctx);
+      }
+
+      broadcast({ type: "plan_deleted", ctxId, planId });
+      res.json({ ok: true, planId });
     } catch (e) {
       sendError(res, e, req);
     }

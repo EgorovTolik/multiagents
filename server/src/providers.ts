@@ -3,6 +3,10 @@ import path from "node:path";
 import { parseModelList, writeJsonAtomic } from "./utils";
 import { validateProviderUrl } from "./ssrf-guard";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { createLogger } from "./logger";
+
+// WP-R3d (#46-гигиена): вместо прямых console.* — общий логгер с LOG_LEVEL.
+const logger = createLogger("providers");
 
 export type ModelRuntimeInstance = Awaited<ReturnType<typeof ModelRuntime.create>>;
 
@@ -59,7 +63,7 @@ export class ProviderRegistry {
   private async isUsableUrl(url: string): Promise<boolean> {
     const verdict = await validateProviderUrl(url);
     if (!verdict.ok) {
-      console.warn(`[providers] SSRF-guard: url провайдера отклонён (${verdict.reason})`);
+      logger.warn(`SSRF-guard: url провайдера отклонён (${verdict.reason})`);
       return false;
     }
     return true;
@@ -96,7 +100,8 @@ export class ProviderRegistry {
       writeJsonAtomic(configPath, config);
       this.registry.reload();
     } catch (e) {
-      console.log(`[providers] ошибка сброса модели агента ${agentId}:`, e);
+      // Ошибка записи config.json — уровень warn/error по смыслу (раньше console.log).
+      logger.warn(`ошибка сброса модели агента ${agentId}:`, e);
     }
   }
 
@@ -125,7 +130,7 @@ export class ProviderRegistry {
       if (allIds.length > 0) {
         this.registerProviderModels(runtime, id, allIds);
       }
-      console.log(`[providers] провайдер ${id} зарегистрирован в pi SDK: ${allIds.length} моделей${live.length === 0 ? " (сервер недоступен — из config.json)" : ""}`);
+      logger.info(`провайдер ${id} зарегистрирован в pi SDK: ${allIds.length} моделей${live.length === 0 ? " (сервер недоступен — из config.json)" : ""}`);
     }
   }
 
@@ -165,13 +170,13 @@ export class ProviderRegistry {
     if (runtime.getModel(providerId, modelId)) return true;
     const pcfg = this.providers[providerId];
     if (!pcfg?.url) {
-      console.warn(`[providers] провайдер «${providerId}» не найден в config.json — модель ${spec} недоступна`);
+      logger.warn(`провайдер «${providerId}» не найден в config.json — модель ${spec} недоступна`);
       return false;
     }
     // WP-B/kling#5: повторная SSRF-валидация перед fetch (url мог измениться через PUT
     // без перезапуска; смена резолва домена между проверками — задокументированное ограничение).
     if (!(await this.isUsableUrl(pcfg.url))) {
-      console.warn(`[providers] SSRF-guard: провайдер «${providerId}» отклонён — модель ${spec} недоступна`);
+      logger.warn(`SSRF-guard: провайдер «${providerId}» отклонён — модель ${spec} недоступна`);
       return false;
     }
     const liveResult = await this.fetchProviderModels(pcfg.url.replace(/\/$/, ""), pcfg.apiKey);
@@ -179,7 +184,7 @@ export class ProviderRegistry {
     const known = this.knownModelIds.get(providerId) ?? new Set<string>();
     const ids = [...new Set([...known, ...live, modelId])];
     this.registerProviderModels(runtime, providerId, ids);
-    console.log(`[providers] провайдер ${providerId} обновлён: ${ids.length} моделей (добавлена «${modelId}»)`);
+    logger.info(`провайдер ${providerId} обновлён: ${ids.length} моделей (добавлена «${modelId}»)`);
     return !!runtime.getModel(providerId, modelId);
   }
 
@@ -196,14 +201,14 @@ export class ProviderRegistry {
 
       const reachable = this.providerReachable.get(providerId) ?? false;
       if (!reachable) {
-        console.warn(`[providers] провайдер «${providerId}» недоступен — коррекция модели агента ${agent.id} пропущена (config.json не изменён)`);
+        logger.warn(`провайдер «${providerId}» недоступен — коррекция модели агента ${agent.id} пропущена (config.json не изменён)`);
         continue;
       }
 
       const available = this.knownModelIds.get(providerId) ?? new Set<string>();
       if (available.size === 0) {
         // Провайдер доступен, но список моделей пуст — все настроенные модели сбрасываем в null
-        console.log(`[providers] агент ${agent.id}: провайдер ${providerId} доступен, но список моделей пуст — модель сброшена`);
+        logger.info(`агент ${agent.id}: провайдер ${providerId} доступен, но список моделей пуст — модель сброшена`);
         this.resetAgentModel(agent.id);
         corrected++;
         continue;
@@ -222,10 +227,10 @@ export class ProviderRegistry {
 
       if (available.size === 1) {
         const onlyModel = [...available][0];
-        console.log(`[providers] агент ${agent.id}: модель «${modelId}» недоступна, выбрана единственная доступная «${onlyModel}»`);
+        logger.info(`агент ${agent.id}: модель «${modelId}» недоступна, выбрана единственная доступная «${onlyModel}»`);
         cfg.model = `${providerId}/${onlyModel}`;
       } else {
-        console.log(`[providers] агент ${agent.id}: модель «${modelId}» недоступна (сервер вернул ${available.size} моделей), сброшено в null`);
+        logger.info(`агент ${agent.id}: модель «${modelId}» недоступна (сервер вернул ${available.size} моделей), сброшено в null`);
         cfg.model = null;
       }
       // WP-B/kling#7: атомарная запись (tmp+rename).

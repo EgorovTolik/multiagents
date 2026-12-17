@@ -2,6 +2,7 @@ import { Router } from "express";
 import fs from "fs";
 import type { AgentRunner } from "../runner";
 import { validationError } from "../error-types";
+import { sendInternalError } from "../api-error";
 import { writeJsonAtomic } from "../utils";
 import { validateProviderUrl } from "../ssrf-guard";
 
@@ -121,7 +122,8 @@ export function createConfigRouter(runner: AgentRunner, configPath: string, mode
     try {
       current = JSON.parse(fs.readFileSync(configPath, "utf8")) as Record<string, unknown>;
     } catch (e) {
-      res.status(500).json(validationError("config.json повреждён или недоступен для чтения", { cause: String(e) }));
+      // WP-R3d (N10): internals (String(e) с путём/errno) — только в лог; клиенту без деталей.
+      sendInternalError(res, "config.json повреждён или недоступен для чтения", e, { method: req.method, url: req.originalUrl });
       return;
     }
     const body = req.body as unknown as UpdateConfigBody;
@@ -180,7 +182,8 @@ export function createConfigRouter(runner: AgentRunner, configPath: string, mode
       runner.updateSystemConfig();
       syncAuthKeys();
     } catch (e) {
-      res.status(500).json(validationError("Не удалось записать config.json", { cause: String(e) }));
+      // WP-R3d (N10): internals записи — только в лог; клиенту generic-сообщение.
+      sendInternalError(res, "Не удалось записать config.json", e, { method: req.method, url: req.originalUrl });
       return;
     }
 

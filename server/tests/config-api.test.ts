@@ -334,3 +334,29 @@ describe('validateConfigValues (unit)', () => {
     expect(Object.keys(validateConfigValues({ port: 1, maxHandoffs: 0, stallTimeoutMs: 1, maxUploadSizeMb: 0.5, recoveryMode: 'router_agent' }))).toHaveLength(0);
   });
 });
+
+// ─── WP-R3d (N10): internals 500-ошибок — только в лог, не в тело ответа ──
+describe('PUT /api/config — битый config.json (WP-R3d/N10)', () => {
+  it('500: generic-сообщение без details.cause со String(e) (internals — только серверный лог)', async () => {
+    // configPath указывает на несуществующий файл — readFileSync кинет ENOENT с путём
+    const missing = path.join(os.tmpdir(), `cfg-missing-${process.pid}-${Date.now()}`, 'config.json');
+    const handle = await startTestApp(missing);
+    try {
+      const res = await fetch(`${handle.baseUrl}/api/config`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: 'prov-a/m' }),
+      });
+      expect(res.status).toBe(500);
+      const body = await res.json();
+      expect(body.code).toBe('INTERNAL_ERROR');
+      expect(body.message).toContain('config.json');
+      // internals раньше утекали в details.cause: ни пути, ни errno, ни cause
+      expect(body.details).toBeUndefined();
+      expect(JSON.stringify(body)).not.toContain('ENOENT');
+      expect(JSON.stringify(body)).not.toContain(missing);
+    } finally {
+      handle.server.close();
+    }
+  });
+});

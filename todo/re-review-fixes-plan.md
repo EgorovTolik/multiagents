@@ -111,30 +111,40 @@ server tsc 0 · vitest 391/391 · eslint 0/0 · план-менеджер 78/78 
 
 ## Wave R3 — plan-manager hardening + API
 
-### WP-R3a · Subplan lifecycle & depth 🟡
+### WP-R3a · Subplan lifecycle & depth 🟡 — ✅ ЗАВЕРШЁН
 - Shared subplan deletion по D5 (scan-ссылок перед removeSubplanFile)
 - findStepById: nestingDepthError пробрасывать (не «not found») — консистентно с countSteps/detailed (#12)
 - Embedded subplans грузить через менеджер вызывающего, не глобальный singleton (#13)
 - getCachedPlan: staleness-check как у loadPlan (#31)
 - Corrupt-restore: fallback на чтение без живого лока / явный timeout-путь (#30); releaseFileLock TOCTOU — сузить окно или задокументировать (#29)
 - Зона: `components/plan-manager/src/**`, тесты
+- **Итог:**
+  - **#11/D5:** `subplanFileStillReferenced` (plan.js) — resolved-path scan дерева после splice перед `removeSubplanFile`; inline-ветка PlanStep сканирует дерево-владельца (`_ownerTreeSteps`: вверх по parentPlan до Plan-корня), рекурсия во embedded-подплан прокидывает `_outerScans` (scan-контекст внешних деревьев), так что удаление внутри подплана видит shared-ссылки соседей внешнего дерева. Obход embedded через `step.plan()` (кэш/менеджер), при превышении глубины — консервативно «есть ссылка» (файл не удаляем). Leak inline-подшагов задокументирован в doc removeSubplanFile (принятый долг, D5)
+  - **#12:** маркер `err.isNestingDepthError` на nestingDepthError; embedded-catch в PlanStep.findStepById пробрасывает его наверх (обычный miss — по-прежнему null). Тест цикла A→B обновлён в wp-e.test.js (бывший assert «resolves null» заменён на throw+маркер)
+  - **#13:** `_ownerManager` прокидывается Plan→шаги: createPlan/loadPlanByFile → `Plan.fromJSON(data, filePath, ownerManager)` → `_deserializeStep`/addStep/addPlan/setPlan; PlanStep.plan() грузит через менеджера-владельца, singleton — только fallback для шагов без владельца (тест: getInstance mock-throws — не вызывается)
+  - **#31:** `getCachedPlan` со staleness-check (`_isCacheStaleSync`, statSync + общий компаратор `_snapshotMismatch`): устаревшая запись выбрасывается → null (re-read — работа loadPlan; getter остаётся синхронным — серверный plan-service/test rely на sync-контракт)
+  - **#30:** corrupt-restore — бэкап читается ОДИН раз в память; захват лока с явным коротким тайм-аутом `min(PLAN_MANAGER_LOCK_TIMEOUT_MS, 2000)`: при занятом live-локе данные из .prev отдаются без исключения (read-only phụcание), файл+`.prev` целы, восстановление completes после освобождения лока
+  - **#29:** TOCTOU releaseFileLock — осознанно принятый risk задокументирован в doc-блоке (compare+unlink подряд без промежуточного IO; userspace compare-and-unlink невозможен)
+  - **Тесты:** новый `tests/r3a.test.js` (15 тестов); план-менеджер 102/102 · server tsc 0 · server vitest 440/440
 
-### WP-R3b · REST DELETE /api/plans/:planId 🔷
+### WP-R3b · REST DELETE /api/plans/:planId 🔷 — ✅ ЗАВЕРШЁН
 - Добавить endpoint (owner — REST как явный пользовательский путь; tool delete_plan остаётся); broadcast `plan_deleted` консистентно (всегда при удалении активного) (#28)
 - delete-plan tool: переиспользовать PlanService runner'а вместо `new PlanService()` на pi-сессию (N15)
 - Зона: `server/src/api/plans.ts`, `server/src/tools/delete-plan.ts`, тесты
+- **Итог:** DELETE /api/plans/:planId?ctxId=… — валидация ctxId/planId + containment (общий validatePlanTarget), удаление через PlanService.deletePlan (та же реализация, что у тула), сброс активной ссылки контекста, `plan_deleted` ВСЕГДА при успешном удалении (REST и тул консистентны; ws-types: planId опционален). N15: lazy-singleton PlanService модуля в delete-plan.ts (эквивалентен раннеровому — оба на singleton PlanManager). Тесты: +7 (plans-api DELETE), план-тулы расширены. Гейты: tsc 0 / vitest 440 / eslint 0-0
 
 ### WP-R3c · PUT /api/plans транзакционность по D4 🟡
 - Все операции (statusUpdates/addStep/removeStep) собирать и применять под одним exclusive-локом + один save; ошибка → zero-mutation
 - Зона: `server/src/api/plans.ts`, `components/plan-manager/src/plan-service.*`, тесты
 
-### WP-R3d · Серверные мелочи 🔷
+### WP-R3d · Серверные мелочи 🔷 — ✅ ЗАВЕРШЁН
 - config.ts:124,183 `String(e)` в details 500 → общие sendError-принципы (internals только лог) (N10)
 - providers.ts console.* → logger (#46-гигиена)
 - mutex cancelContextWaiters: emit'ить событие отмены, чтобы UI не залипал в chain_waiting (#27)
 - validateParam: `..`-субстрат режет легитимные «my..file.md» → проверять сегментами (#46-гигиена)
 - delete_context await disposeContext — liveness-заметка задокументировать (или timeout-race)
 - Зона: `server/src/**`, тесты
+- **Итог:** api-error.ts +`sendInternalError` (понятное сообщение клиенту, internals в логгер; config.ts оба catch переведены, код ответа VALIDATION_ERROR→INTERNAL_ERROR — корректнее для 500). providers.ts → createLogger("providers") (LOG_LEVEL-совместимо, префикс [providers] сохранён форматом логгера). mutex: additive-событие `agent_wait_cancelled {ctxId, agentId}` на каждого отменённого waiter'а (новый тип в ws-types, фронт игнорит). validateParam: «/» по-прежнему запрещён целиком, «..» — проверка сегмента split('/') (new tests/utils.test.ts: «my..file.md» валиден). delete_context: timeout-race 5s (withDisposeTimeout в index.ts) — залипший dispose не блокирует удаление, остаточный рант прикрыт стражем ContextStore.appendMessage. Остатки e.message в клиентах вне зоны: index.ts WS `{type:"error", message}` и archive-queue status.error — существующая конвенция, не тронуты. Гейты: tsc 0 / vitest 440 / eslint 0-0
 
 ---
 

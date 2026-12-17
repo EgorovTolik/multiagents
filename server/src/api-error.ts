@@ -59,6 +59,20 @@ export function sendError(res: Response, e: unknown, ctx?: ErrorLogContext): voi
     .json({ code: err.code, message: err.message, ...(err.details !== undefined ? { details: err.details } : {}) });
 }
 
+/**
+ * WP-R3d (N10): 500 с ПОНЯТНЫМ клиенту сообщением и internals только в логе.
+ * Раньше роутеры клали String(e) в details 500-ответов — туда мог утекть путь
+ * к файлу / errno / текст исключения. Здесь клиент получает {code: INTERNAL_ERROR,
+ * message}, а исходная ошибка целиком уходит в серверный логгер.
+ */
+export function sendInternalError(res: Response, friendlyMessage: string, e: unknown, ctx?: ErrorLogContext): void {
+  logger.error(
+    `500 ${ctx?.method ?? "?"} ${ctx?.url ?? "?"}: ${friendlyMessage}`,
+    e instanceof Error ? e : new Error(String(e)),
+  );
+  res.status(500).json(internalError(friendlyMessage));
+}
+
 /** Express error-middleware: синхронные throw (и next(err)) → JSON-контракт ошибок. */
 export function apiErrorMiddleware(
   err: unknown,

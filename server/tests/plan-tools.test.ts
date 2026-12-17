@@ -105,7 +105,8 @@ describe("WP-F: тулы планирования", () => {
       expect(text(res)).toContain("удалён");
       expect(fs.existsSync(file)).toBe(false);
       expect(store.getActivePlanId(store.get(ctxId)!)).toBeUndefined();
-      expect(events.some((e) => e.type === "plan_deleted" && e.ctxId === ctxId)).toBe(true);
+      // WP-R3b (#28): событие несёт planId и эмитится при удалении активного плана
+      expect(events.some((e) => e.type === "plan_deleted" && e.ctxId === ctxId && e.planId === plan.id)).toBe(true);
     });
 
     test("неактивный план: файл удалён, активная ссылка не тронута", async () => {
@@ -114,10 +115,13 @@ describe("WP-F: тулы планирования", () => {
       // Создаём второй план и оставляем первый активным
       const other = await manager.createPlan(ctxId, { title: "План B", createdBy: "u" });
       const tool = makeDeletePlanTool(ctxId, store, emit as any);
+      events.length = 0;
       const res = await (tool as any).execute("d2", { planId: other.id });
       expect(isErr(res)).toBe(false);
       expect(fs.existsSync(path.join(pmRoot, ctxId, "plans", `${other.id}.json`))).toBe(false);
       expect(store.getActivePlanId(store.get(ctxId)!)).toBe(planA.id);
+      // WP-R3b (#28): plan_deleted эмитится ВСЕГДА — консистентно с REST DELETE
+      expect(events.some((e) => e.type === "plan_deleted" && e.ctxId === ctxId && e.planId === other.id)).toBe(true);
     });
 
     test("isError: невалидный planId (traversal) — файл чужого контекста НЕ тронут", async () => {

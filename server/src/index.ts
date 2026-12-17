@@ -35,9 +35,43 @@ import { createMistakesRouter } from "./api/mistakes";
 import { ArchiveQueue } from "./archive-queue";
 import { parseClientMessage, computeMaxWsPayloadBytes, computeWsLimits } from "./ws-validation";
 import type { ServerToClientMessage } from "./ws-types";
-import { createLogger } from "./logger";
+import { createLogger, type Logger } from "./logger";
 
 const logger = createLogger("server");
+
+/** WP-R3d (#27-liveness): максимум ожидания disposeContext в delete_context. */
+export const DISPOSE_WAIT_TIMEOUT_MS = 5000;
+
+/**
+ * WP-R3d (#27-liveness): ждём закрытие сессий контекста не дольше таймаута.
+ * Зависший dispose не должен блокировать удаление контекста навсегда — по
+ * истечении таймаута логируем и продолжаем (остаточный рант прикрыт стражем
+ * ContextStore.appendMessage — см. комментарий у delete_context).
+ */
+async function withDisposeTimeout(closing: Promise<void>, ctxId: string, log: Logger): Promise<void> {
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      closing,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          resolve();
+        }, DISPOSE_WAIT_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  if (timedOut) {
+    log.warn(
+      `delete_context ${ctxId}: disposeContext не завершился за ${DISPOSE_WAIT_TIMEOUT_MS}мс — продолжая удаление (страж: ContextStore.appendMessage)`,
+    );
+    // Отложенный reject закрытия сессий не оставляем без внимания (иначе unhandled rejection).
+    void closing.catch((e) => log.warn(`delete_context ${ctxId}: disposeContext reject после таймаута:`, e));
+  }
+}
 
 interface ServerConfig {
   port?: number;
@@ -309,7 +343,14 @@ wss.on("connection", (ws) => {
           // ПЕРЕД rmSync каталога — иначе in-flight стрим мог бы пересоздать
           // contexts/<id>/messages.jsonl. Дополнительный страж: appendMessage
           // ContextStore пропускает сообщения удалённых контекстов.
-          await runner.disposeContext(msg.ctxId);
+          //
+          // WP-R3d (#27-liveness): зависший dispose (напр., сессия не отвечает на close)
+          // не должен блокировать удаление навсегда — ждём не дольше
+          // DISPOSE_WAIT_TIMEOUT_MS, затем логируем и продолжаем удаление.
+          // Принятый остаточный риск (поздний appendMessage от закрытой сессии)
+          // уже прикрыт стражем ContextStore: сообщения удалённого контекста
+          // пропускаются; хуже пустая запись в лог, чем залипший delete_context.
+          await withDisposeTimeout(runner.disposeContext(msg.ctxId), msg.ctxId, logger);
           store.delete(msg.ctxId);
           broadcast({ type: "context_deleted", ctxId: msg.ctxId });
           break;

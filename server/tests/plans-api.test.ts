@@ -33,6 +33,9 @@ function makeStoreStub() {
     metas,
     get: (ctxId: string) => metas.get(ctxId),
     getActivePlanId: (meta: { activePlanId?: string }) => meta?.activePlanId,
+    // WP-R3b: роутер DELETE вызывает save() после сброса активной ссылки;
+    // стаб мутирует общие объекты metas по ссылке — достаточно no-op.
+    save: (_meta: unknown) => {},
   };
 }
 
@@ -130,6 +133,73 @@ describe('POST /api/plans', () => {
 
     const file = path.join(rootDir, VALID_CTX, 'plans', `${body.plan.id}.json`);
     expect(fs.existsSync(file)).toBe(true);
+  });
+});
+
+// ─── WP-R3b (#28): REST DELETE /api/plans/:planId — явный пользовательский путь удаления ──
+describe('WP-R3b: DELETE /api/plans/:planId', () => {
+  function del(planId: string, ctxId?: string | null) {
+    const qs = ctxId === undefined || ctxId === null ? '' : `?ctxId=${encodeURIComponent(ctxId)}`;
+    return fetch(`${handle.baseUrl}/api/plans/${planId}${qs}`, { method: 'DELETE' });
+  }
+
+  it('400 без ctxId (конвенция query-параметра, как у GET/PUT)', async () => {
+    const res = await del(randomUUID(), null);
+    expect(res.status).toBe(400);
+    const body = await res.json();
+    expect(body.code).toBe('VALIDATION_ERROR');
+  });
+
+  it('400 на невалидный ctxId и на не-UUID planId', async () => {
+    expect((await del(randomUUID(), '../evil')).status).toBe(400);
+    expect((await del('not-a-uuid', VALID_CTX)).status).toBe(400);
+  });
+
+  it('200 {ok:true, planId}: файл удалён, активная ссылка очищена, plan_deleted эмитится', async () => {
+    const plan = await planService.createPlan(VALID_CTX, { title: 'Удаляемый', createdBy: 'u' });
+    const file = path.join(rootDir, VALID_CTX, 'plans', `${plan.id}.json`);
+    expect(fs.existsSync(file)).toBe(true);
+    storeStub.metas.get(VALID_CTX)!.activePlanId = plan.id;
+    wsEvents.length = 0;
+
+    const res = await del(plan.id, VALID_CTX);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, planId: plan.id });
+
+    // Файл удалён с диска
+    expect(fs.existsSync(file)).toBe(false);
+    // Активная ссылка контекста сброшена (стаб мутирует объект по ссылке)
+    expect(storeStub.getActivePlanId(storeStub.metas.get(VALID_CTX)!)).toBeUndefined();
+    // Broadcast plan_deleted ВСЕГДА при удалении активного плана (#28)
+    expect(wsEvents).toContainEqual({ type: 'plan_deleted', ctxId: VALID_CTX, planId: plan.id });
+  });
+
+  it('неактивный план: активная ссылка не тронута, но plan_deleted всё равно эмитится (#28)', async () => {
+    const active = await planService.createPlan(VALID_CTX, { title: 'Активный', createdBy: 'u' });
+    const other = await planService.createPlan(VALID_CTX, { title: 'Простой', createdBy: 'u' });
+    storeStub.metas.get(VALID_CTX)!.activePlanId = active.id;
+    wsEvents.length = 0;
+
+    const res = await del(other.id, VALID_CTX);
+    expect(res.status).toBe(200);
+    expect(fs.existsSync(path.join(rootDir, VALID_CTX, 'plans', `${other.id}.json`))).toBe(false);
+    // Ссылка на активный план intact
+    expect(storeStub.getActivePlanId(storeStub.metas.get(VALID_CTX)!)).toBe(active.id);
+    // REST-клиенты ждут событие синхронизации — даже когда удалённый план не был активным
+    expect(wsEvents.some((e) => e.type === 'plan_deleted' && e.planId === other.id)).toBe(true);
+  });
+
+  it('404 {code:"NOT_FOUND"} для несуществующего плана (валидный UUID)', async () => {
+    const res = await del(randomUUID(), VALID_CTX);
+    expect(res.status).toBe(404);
+    const body = await res.json();
+    expect(body.code).toBe('NOT_FOUND');
+  });
+
+  it('повторное удаление того же плана → 404 (идемпотентность на уровне файла)', async () => {
+    const plan = await planService.createPlan(VALID_CTX, { title: 'Один раз', createdBy: 'u' });
+    expect((await del(plan.id, VALID_CTX)).status).toBe(200);
+    expect((await del(plan.id, VALID_CTX)).status).toBe(404);
   });
 });
 

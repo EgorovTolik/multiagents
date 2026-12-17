@@ -272,6 +272,18 @@ export interface WsMsgChainWaiting {
   agentId: string;
 }
 
+/**
+ * WP-R3d (#27): waiter контекста отменён через MutexManager.cancelContextWaiters
+ * (abort / delete_context) во время ожидания мьютекса агента. Additive-событие:
+ * клиентские обработчики его пока не знают и игнорируют; нужно, чтобы UI не
+ * залипал в состоянии chain_waiting после отмены.
+ */
+export interface WsMsgAgentWaitCancelled {
+  type: "agent_wait_cancelled";
+  ctxId: string;
+  agentId: string;
+}
+
 export interface WsMsgAskUser {
   type: "ask_user";
   ctxId: string;
@@ -303,6 +315,8 @@ export interface WsMsgPlanUpdated {
 export interface WsMsgPlanDeleted {
   type: "plan_deleted";
   ctxId: string;
+  /** WP-R3b (#28): ID удалённого плана — REST-клиенту нужно знать, какой именно план удалён. */
+  planId?: string;
 }
 
 export interface WsMsgSystemNotice {
@@ -378,6 +392,7 @@ export type ServerToClientMessage =
   | WsMsgHandoff
   | WsMsgHandoffPending
   | WsMsgChainWaiting
+  | WsMsgAgentWaitCancelled
   | WsMsgAskUser
   | WsMsgAgentNotification
   | WsMsgPlanCreated

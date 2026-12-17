@@ -1,9 +1,19 @@
 import fs from "node:fs";
 import path from "node:path";
 
-/** Валидирует URL-параметр: запрет на .. и / — защита от path traversal. */
+/**
+ * Валидирует URL/именной параметр: запрет сегментов «..» и «/» — защита от path traversal.
+ *
+ * WP-R3d (#46-гигиена): раньше использовался substring-поиск «..», который резал
+ * легитимные значения вида «my..file.md». Теперь проверка сегментами: «..» —
+ * это отдельный путь-сегмент (split по «/»), а не подстрока любого имени.
+ */
 export function validateParam(value: string): boolean {
-  return !!value && !value.includes("..") && !value.includes("/");
+  if (!value) return false;
+  // «/» запрещён целиком (параметр — один сегмент пути); «..» проверяется как
+  // путь-сегмент (split), а не подстрока, — «my..file.md» остаётся валидным именем.
+  if (value.includes("/")) return false;
+  return value.split("/").every((seg) => seg !== "..");
 }
 
 /** Парсинг списка моделей из ответа OpenAI-compatible API (data или models). */

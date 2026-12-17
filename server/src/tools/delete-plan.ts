@@ -15,15 +15,27 @@ import { isValidPlanId, toolError, toolOk } from "./plan-utils";
  * - Семантика СИНХРОНИЗИРОВАНА с PlanService.deletePlan и REST-слоем: тул
  *   удаляет файл плана с диска (+ .prev) и чистит кэш менеджера; если удалённый
  *   план был активным — дополнительно снимается активная ссылка контекста.
- *   Раньше тул лишь обнулял активную ссылку («файл сохраняется для истории»),
- *   что расходилось с PlanService.deletePlan (удаляет файл).
  * - planId валидируется по UUID-формату до обращения к диску (WP-A/WP-F:
  *   защита от path traversal через тул).
+ *
+ * WP-R3b (#28): broadcast `plan_deleted` эмитится ВСЕГДА при успешном удалении
+ * (раньше — только когда удалённый план был активным). REST- и WS-клиенты ждут
+ * событие синхронизации одинаково вне зависимости от пути удаления; событие
+ * additive, клиентские обработчики не тронуты. Консистентно с DELETE /api/plans/:planId.
+ *
+ * WP-R3b (N15): единый PlanService на процесс вместо `new PlanService()` на каждую
+ * pi-сессию. buildAgentTools вызывается на сессию и не получает готовый экземпляр
+ * раннера (его сигнатура не менялась — минимальный дифф), поэтому — lazy-singleton
+ * модуля: PlanService() без options использует тот же singleton PlanManager
+ * (общий contextsRoot), что и рантайм-тулы с API — инстансы эквивалентны.
  */
+let sharedPlanService: PlanService | null = null;
+function getSharedPlanService(): PlanService {
+  if (!sharedPlanService) sharedPlanService = new PlanService();
+  return sharedPlanService;
+}
+
 export function makeDeletePlanTool(ctxId: string, store: ContextStore, emit: Emit) {
-  // Тот же singleton PlanManager, что у рантайм-тулов и API (runner создаёт
-  // PlanService без options) — удаление идёт через ЕДИНУЮ реализацию PlanService.
-  const planService = new PlanService();
 
   return defineTool({
     name: "delete_plan",
@@ -56,7 +68,7 @@ export function makeDeletePlanTool(ctxId: string, store: ContextStore, emit: Emi
 
       try {
         // ЕДИНАЯ реализация удаления: файл <plans>/<id>.json + .prev с диска, кэш менеджера.
-        const removed = await planService.deletePlan(ctxId, planId);
+        const removed = await getSharedPlanService().deletePlan(ctxId, planId);
 
         if (!removed) {
           // Файла нет и выше план не загрузился — удалять нечего.
@@ -68,8 +80,10 @@ export function makeDeletePlanTool(ctxId: string, store: ContextStore, emit: Emi
         if (activePlanId === planId) {
           ctx.activePlanId = undefined;
           store.save(ctx);
-          emit({ type: "plan_deleted", ctxId });
         }
+        // WP-R3b (#28): событие ВСЕГДА при успешном удалении — клиентская
+        // синхронизация не зависит от того, был ли план активным.
+        emit({ type: "plan_deleted", ctxId, planId });
 
         return toolOk(
           `План ${planId} («${planTitle}») удалён с диска.` +

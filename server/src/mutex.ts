@@ -44,6 +44,11 @@ export class MutexManager {
    * (abort / delete_context). Отменённый waiter резолвится false — работа не
    * стартует, владение мьютексом не получает. Возвращает true, если был
    * отменён хотя бы один waiter.
+   *
+   * WP-R3d (#27): на каждого отменённого waiter'а эмитится
+   * `agent_wait_cancelled` — иначе клиентское состояние chain_waiting (отправленное
+   * при постановке в очередь) могло залипнуть: resolve(false) без события UI не
+   * узнавал об отмене. Событие additive — фронт его пока игнорирует.
    */
   cancelContextWaiters(ctxId: string): boolean {
     let cancelled = false;
@@ -52,7 +57,10 @@ export class MutexManager {
       if (kept.length === waiters.length) continue;
       cancelled = true;
       for (const w of waiters) {
-        if (w.ctxId === ctxId) w.resolve(false);
+        if (w.ctxId === ctxId) {
+          w.resolve(false);
+          this.emit({ type: "agent_wait_cancelled", ctxId: w.ctxId, agentId });
+        }
       }
       if (kept.length > 0) {
         this.agentWaiters.set(agentId, kept);
