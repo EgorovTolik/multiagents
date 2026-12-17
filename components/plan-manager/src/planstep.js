@@ -145,9 +145,21 @@ export class PlanStep {
       try {
         return await plan.removeStep(stepId, _depth + 1);
       } catch (e) {
-        // Шаг не найден в embedded plan — нормальный ход поиска.
-        // WP-E/M7: раньше глоталось пустым catch; логируем на debug-уровне.
-        getLogger().debug(`[step] Шаг ${stepId} не найден в подплане ${this.planFile}: ${e.message}`);
+        // WP-R1c (rerun #10): нормальный ход поиска — только STEP_NOT_FOUND
+        // («не здесь, продолжаем обход»). Раньше catch глотал ЛЮБУЮ ошибку в
+        // false: IO/save-сбой или nestingDepthError внутри подплана молча
+        // превращались в «шаг не найден», а корень бросал STEP_NOT_FOUND,
+        // хотя шаг мог быть уже удалён и сохранён. Прочие ошибки пробрасываем
+        // наверх с контекстом (исходная — в cause).
+        if (String((e && e.message) || '').startsWith('STEP_NOT_FOUND:')) {
+          getLogger().debug(`[step] Шаг ${stepId} не найден в подплане ${this.planFile}: ${e && e.message}`);
+        } else {
+          const wrapped = new Error(
+            `[plan] removeStep(${stepId}): ошибка при удалении из подплана ${this.planFile}: ${(e && e.message) || e}`
+          );
+          wrapped.cause = e;
+          throw wrapped;
+        }
       }
     }
 

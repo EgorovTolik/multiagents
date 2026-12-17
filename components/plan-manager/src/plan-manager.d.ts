@@ -147,7 +147,12 @@ declare class Plan {
   setStepStatus(stepId: string, status: StepStatus): Promise<void>;
   setStepTask(stepId: string, task: string): Promise<void>;
   findStepById(stepId: string, _depth?: number): Promise<PlanStep | null>;
-  removeStep(stepId: string, _depth?: number): Promise<void>;
+  /**
+   * Удалить шаг (включая поиск во встроенных подпланах). WP-R1c: true при
+   * успехе на любом уровне рекурсии (раньше — undefined, что ломало цикл
+   * поиска и приводило к ложному STEP_NOT_FOUND у корня).
+   */
+  removeStep(stepId: string, _depth?: number): Promise<boolean>;
   attachTaskFile(stepId: string, filePath: string): Promise<void>;
   attachResultFile(stepId: string, filePath: string): Promise<void>;
   setPlan(stepId: string, subplanPathOrObject: string | Plan): Promise<void>;

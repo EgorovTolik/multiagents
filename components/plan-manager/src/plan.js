@@ -328,7 +328,31 @@ export class Plan {
     if (!this.filePath) {
       throw new Error(`Cannot save plan ${this.id}: filePath is not set`);
     }
-    return runExclusive(this._lockKey(), () => this._saveLocked());
+    await runExclusive(this._lockKey(), () => this._saveLocked());
+    // WP-R1c: успешное сохранение делает план «свежим» — обновляем _diskSnapshot
+    // (mtimeMs/size), по которому PlanManager проверяет устаревание кэша
+    // (_isCacheStale). Раньше снапшот ставился только при create/load, поэтому
+    // любой последующий loadPlan/loadPlanByFile считал собственный save
+    // «внешним изменением»: ложный re-read с диска + warn-спам + замена
+    // кэшированного объекта новым (identity-churn).
+    // Семантика: снапшот фиксирует состояние файла сразу после НАШЕЙ записи;
+    // если между нашим rename и stat успел записать другой процесс — значение
+    // окажется «слегка устаревшим», и кэш консервативно перечитается с диска.
+    await this._refreshDiskSnapshot();
+  }
+
+  /**
+   * @private WP-R1c: best-effort обновить _diskSnapshot из текущего stat
+   * файла. Если файл недоступен сразу после save — оставляем прежнее значение
+   * (следующая проверка staleness корректно перочитает с диска).
+   */
+  async _refreshDiskSnapshot() {
+    try {
+      const st = await stat(resolve(this.filePath));
+      this._diskSnapshot = { mtimeMs: st.mtimeMs, size: st.size };
+    } catch {
+      // файл недоступен — не трогаем предыдущий снапшот
+    }
   }
 
   /**
@@ -576,10 +600,14 @@ export class Plan {
   /**
    * Удалить шаг и все его подзадачи.
    * @param {string} stepId - ID шага
-   */
-  /**
-   * @param {string} stepId
    * @param {number} [_depth] Внутренний счётчик глубины (guard циклов planFile).
+   * @returns {Promise<boolean>} true при успехе — direct-hit ИЛИ «удалено из
+   *   подшагов/встроенного подплана». WP-R1c (регрессия WP-E): раньше оба пути
+   *   делали `return;` → undefined, и цикл поиска по sub-шагам считал любое
+   *   embedded-удаление неуспешным: шаг УЖЕ удалён и сохранён, а вызывающий
+   *   получал STEP_NOT_FOUND от корня. Если шаг не найден нигде — бросается
+   *   STEP_NOT_FOUND (сохраняющееся поведение); прочие ошибки (save/IO,
+   *   nestingDepthError) пробрасываются наверх без маскировки.
    */
   async removeStep(stepId, _depth = 0) {
     if (_depth > MAX_NESTING_DEPTH) throw nestingDepthError(this.filePath || `plan ${this.id}`);
@@ -594,14 +622,14 @@ export class Plan {
         if (removed && removed.planFile) {
           await removeSubplanFile(removed.planFile);
         }
-        return;
+        return true;
       }
 
       // Поиск в подшагах всех шагов
       for (const step of this.steps) {
         const removed = await step.removeStep(stepId, _depth + 1);
         if (removed) {
-          return;
+          return true;
         }
       }
 
