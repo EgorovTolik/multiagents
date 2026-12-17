@@ -11,6 +11,8 @@ interface MistakesPageProps {
   analyzedCtxId: string;
   api: ClientApi;
   agents: AgentInfo[];
+  /** Тост-канал (WP-R2e/L6) — прокидывается в SimpleChat/FlowManagerChat из App. */
+  notify?: (text: string) => void;
 }
 
 /** Сырое сообщение из GET /api/contexts/:id/messages. */
@@ -22,7 +24,7 @@ interface RawMessage {
   ts?: number;
 }
 
-export default function MistakesPage({ analyzedCtxId, api, agents }: MistakesPageProps) {
+export default function MistakesPage({ analyzedCtxId, api, agents, notify }: MistakesPageProps) {
   const [analyzedCtx, setAnalyzedCtx] = useState<{ id: string; name: string } | null>(null);
   const [analyzedMessages, setAnalyzedMessages] = useState<Message[]>([]);
 
@@ -142,6 +144,7 @@ export default function MistakesPage({ analyzedCtxId, api, agents }: MistakesPag
             messages={analyzedMessages}
             msgIds={analyzedMessages.map((m, i) => m.id ?? `msg-${i}`)}
             agentName={agentName}
+            notify={notify}
           />
           {/* Sticky bottom header */}
           <div className="border-t border-slate-800 bg-slate-950 p-3">
@@ -159,8 +162,8 @@ export default function MistakesPage({ analyzedCtxId, api, agents }: MistakesPag
               {sessionError}
             </div>
           )}
+          {/* WP-R2f: dead-prop ctxId убран из FlowManagerChat (компонент его не использовал) */}
           <FlowManagerChat
-            ctxId={getSessionId() || analyzedCtxId}
             api={api}
             messages={flowMessages}
             runningAgentId={flowRunning ? "flow-manager" : null}
@@ -176,6 +179,7 @@ export default function MistakesPage({ analyzedCtxId, api, agents }: MistakesPag
             onAddFiles={addFlowFiles}
             onSend={(text, files) => handleFlowSend(text, files)}
             onApplySkills={() => {}}
+            notify={notify}
             onAbort={() =>
               sendFlowMessage({
                 type: "abort",

@@ -59,7 +59,7 @@ function MessageMenu({ onTruncate, onCopy }: { onTruncate: () => void; onCopy: (
   );
 }
 
-/**内容的-хэш (FNV-1a-подобный) для контентного ключа строки. */
+/** Хэш содержимого (FNV-1a-подобный) для контентного ключа строки. */
 function hashText(s: string): string {
   let h = 0;
   for (const ch of s) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
@@ -67,13 +67,18 @@ function hashText(s: string): string {
 }
 
 /** Стабильный ключ строки списка сообщений для memo/реконсиляции React:
- *  msgId из стрима → явный id → контентный ключ (ts+роль+агент+текст).
+ *  msgId из стрима → явный id → контентный ключ (ts+роль+агент+текст+ИНДЕКС).
  *  WP-G/L1: фолбэк по позиции (idx-) прилипал к СМЕЩЁННОМУ сообщению после
- *  truncate_history — open-menu оставался не на той строке. */
-export function messageKey(m: Message, _index: number): string {
+ *  truncate_history — open-menu оставался не на той строке.
+ *  WP-R2f/rerun#15: в контентный ключ добавлен индекс среди siblings — tiebreaker
+ *  от коллизий двух одинаковых сообщений («ok» дважды) в одну и ту же мс; без него
+ *  React получал дублирующиеся key (баг ререндеров/склейки строк). Индекс — только
+ *  ДОПОЛНИТЕЛЬНЫЙ суффикс контентного ключа, а не единственный идентификатор. */
+export function messageKey(m: Message, index: number): string {
   if (m.msgId != null) return `mid-${m.msgId}`;
   if (m.id) return `id-${m.id}`;
-  return `ts-${m.ts}-${m.role}-${m.agentId ?? ""}-${m.text.length}-${hashText(m.text)}-${m.thinking?.length ?? 0}`;
+  // ts может быть undefined — строковая интерполяция даёт стабильный "undefined"
+  return `ts-${m.ts}-${m.role}-${m.agentId ?? ""}-${m.text.length}-${hashText(m.text)}-${m.thinking?.length ?? 0}-${index}`;
 }
 
 // Ссылки в ответах открываются в новой вкладке, чтобы не уходить со страницы приложения.

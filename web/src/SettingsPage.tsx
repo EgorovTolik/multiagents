@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { apiFetch, describeError, errorFromResponse, getJSON } from "./api";
 import { Field } from "./components/Field";
 import { ApiKeyInput } from "./components/ApiKeyInput";
+import { useDirtyFormGuard } from "./hooks/useDirtyFormGuard";
 
 interface Provider {
   url: string;
@@ -183,24 +184,9 @@ export default function SettingsPage({
     return provsDirty || fieldsDirty;
   })();
 
-  useEffect(() => {
-    const handler = (e: BeforeUnloadEvent) => {
-      if (anyDirty) {
-        e.preventDefault();
-        e.returnValue = "";
-      }
-    };
-    window.addEventListener("beforeunload", handler);
-    return () => window.removeEventListener("beforeunload", handler);
-  }, [anyDirty]);
-
-  const guardedAction = (action: () => void) => {
-    if (anyDirty) {
-      const ok = window.confirm("Есть несохранённые изменения.\nПродолжить?");
-      if (!ok) return;
-    }
-    action();
-  };
+  // L10/WP-R2e: общий dirty-guard-хук (beforeunload + confirm на уходе); текст
+  // подтверждения — как в локальной копии, которую он заменяет (короткий).
+  const { guard: guardedAction } = useDirtyFormGuard(anyDirty, "Есть несохранённые изменения.\nПродолжить?");
 
   const save = async () => {
     if (!cfg) return;

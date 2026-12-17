@@ -40,15 +40,20 @@ interface UseChatSendOptions {
   input: string;
   attachedFiles: AttachedFile[];
   sentText: string | null;
-  /** WS-соединение установлено? Нет → guard (кнопка и так disabled — вторая линия). */
+  /**
+   * WS-соединение установлено? Нет → сообщение всё равно уходит через api.send
+   * (offline-outbox useServer'а) + тост «Нет соединения — сообщение в очереди».
+   */
   connected: boolean;
   onSend: (text: string, files?: AttachedFile[]) => void;
   onInputChange: (value: string) => void;
   setSentText: (value: string | null) => void;
   setAttachedFiles: Dispatch<SetStateAction<AttachedFile[]>>;
+  /** Тост-канал (WP-R2e/L6): «Нет соединения — сообщение в очереди». Опционально. */
+  notify?: (text: string) => void;
 }
 
-/** Общий handleSend обоих чатов: trim-guard, sentText-guard, connected-guard, очистка. */
+/** Общий handleSend обоих чатов: trim-guard, sentText-guard, очистка. */
 export function useChatSend({
   input,
   attachedFiles,
@@ -58,19 +63,23 @@ export function useChatSend({
   onInputChange,
   setSentText,
   setAttachedFiles,
+  notify,
 }: UseChatSendOptions): () => void {
   return useCallback(() => {
     const text = input.trim();
     if ((!text && attachedFiles.length === 0) || sentText !== null) return;
-    // WP-G/H2: connected-check унифицирован (раньше был только в FlowManagerChat).
-    // При отсутствии соединения сообщение не теряется — встаёт в offline-outbox (api.send),
-    // но guard не даёт «отправить» при разрыве WS.
-    if (!connected) return;
+    // WP-R2b/D1: молчаливый connected-guard убран (сообщение терялось, хотя
+    // комментарий обещал offline-outbox). Теперь при !connected отправка идёт тем же
+    // путём: onSend → api.send(useServer) → очередь outbox + flush при reconnect.
+    // sentText ставится на обоих путях одинаково и сбрасывается по message_received
+    // от сервера; поверх — разовый тост (повторные попытки блокирует сам sentText-
+    // guard до получения подтверждения), чтобы постановка в очередь была видимой.
+    if (!connected) notify?.("Нет соединения — сообщение в очереди");
     setSentText(text || "(файл)");
     onSend(text || "Посмотри на файл", attachedFiles.length > 0 ? attachedFiles : undefined);
     onInputChange("");
     setAttachedFiles([]);
-  }, [input, attachedFiles, sentText, connected, onSend, onInputChange, setSentText, setAttachedFiles]);
+  }, [input, attachedFiles, sentText, connected, onSend, onInputChange, setSentText, setAttachedFiles, notify]);
 }
 
 /** Автофокус поля ввода после завершения ответа агента (главный чат/обучение). */
@@ -102,6 +111,8 @@ export interface ChatSurfaceProps {
   bottomBanner?: ReactNode;
   /** Слот под списком (InputArea) — рендерится после bottomBanner. */
   footer: ReactNode;
+  /** Тост-канал для строк («Скопировано», WP-R2e/L6). По умолчанию NOOP. */
+  notify?: (text: string) => void;
 }
 
 /**
@@ -117,6 +128,7 @@ export function ChatSurface({
   emptyHint,
   bottomBanner,
   footer,
+  notify = NOOP,
 }: ChatSurfaceProps) {
   // ─── Внутреннее состояние (только UI/скролл) ──────────────────────────────
   const [autoScroll, setAutoScroll] = useState(true);
@@ -215,7 +227,7 @@ export function ChatSurface({
                 agentName={agentName}
                 onImageClick={handleImageClick}
                 onTruncate={onTruncate}
-                notify={NOOP}
+                notify={notify}
               />
             );
           })}

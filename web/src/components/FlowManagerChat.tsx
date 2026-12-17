@@ -5,7 +5,9 @@ import { InputArea, type AttachedFile } from "./InputArea";
 import { ChatSurface, useChatSend } from "./ChatCore";
 
 export interface FlowManagerChatProps {
-  ctxId: string;
+  // WP-R2f/rerun#17: мёртвый prop `ctxId` убран — компонент его не читал
+  // (id сессии живёт в MistakesPage и прокидывается в sendFlowMessage напрямую);
+  // synthetic-ctx для ChatHeader собирается внутри.
   api: ClientApi;
   messages: Message[];
   runningAgentId: string | null;
@@ -22,6 +24,8 @@ export interface FlowManagerChatProps {
   onSend: (text: string, files?: AttachedFile[]) => void;
   onApplySkills: (ids: string[]) => void;
   onAbort: () => void;
+  /** Тост-канал (WP-R2e/L6): «Скопировано» в строках + тост offline-очереди. */
+  notify?: (text: string) => void;
 }
 
 /**
@@ -48,6 +52,7 @@ export function FlowManagerChat({
   onSend,
   onApplySkills,
   onAbort,
+  notify,
 }: FlowManagerChatProps) {
   const handleSend = useChatSend({
     input,
@@ -58,6 +63,7 @@ export function FlowManagerChat({
     onInputChange,
     setSentText,
     setAttachedFiles,
+    notify,
   });
 
   // ─── Имя агента по ID — используем переданный resolver или fallback на flow-manager ──
@@ -100,8 +106,9 @@ export function FlowManagerChat({
             placeholder={`Сообщение для ${agentName("flow-manager")}`}
             disabled={
               (input.trim() === "" && attachedFiles.length === 0) ||
-              sentText !== null ||
-              api.status !== "connected"
+              // WP-R2b/D1: при !connected отправка НЕ блокируется — сообщение уйдёт
+              // в offline-outbox и встанет в очередь (тост даёт useChatSend)
+              sentText !== null
             }
             sentText={sentText}
             skills={skills}
@@ -110,6 +117,7 @@ export function FlowManagerChat({
             skillsDisabled={api.status !== "connected"}
           />
         }
+        notify={notify}
       />
     </div>
   );

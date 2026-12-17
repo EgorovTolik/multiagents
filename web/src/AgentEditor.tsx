@@ -3,6 +3,7 @@ import { fetchJSON, getJSON, postJSON } from "./api";
 import { Field } from "./components/Field";
 import { SectionFiles } from "./components/SectionFiles";
 import MarkdownEditor from "./components/MarkdownEditor";
+import { useDirtyFormGuard } from "./hooks/useDirtyFormGuard";
 import { borderClass } from "./utils/style";
 
 interface AgentFileEntry {
@@ -191,30 +192,9 @@ export default function AgentEditor({ onBack }: { onBack: () => void }) {
       isDirty("skills"))
   );
 
-  /** Запустить действие с защитой от потери изменений. */
-  const guardedAction = (action: () => void) => {
-    if (anyDirty) {
-      const ok = window.confirm(
-        "Есть несохранённые изменения.\nЕсли вы уйдёте сейчас, внесённые данные будут потеряны.\n\nПродолжить?"
-      );
-      if (!ok) return;
-      action();
-    } else {
-      action();
-    }
-  };
-
-  // Защита при закрытии вкладки/окна
-  useEffect(() => {
-    const handler = (e: BeforeUnloadEvent) => {
-      if (anyDirty) {
-        e.preventDefault();
-        e.returnValue = "";
-      }
-    };
-    window.addEventListener("beforeunload", handler);
-    return () => window.removeEventListener("beforeunload", handler);
-  }, [anyDirty]);
+  // L10/WP-R2e: общий dirty-guard-хук (beforeunload + confirm на уходе) —
+  // замена локальной копии guardedAction + beforeunload-эффекта, поведение 1-в-1.
+  const { guard: guardedAction } = useDirtyFormGuard(anyDirty);
 
   // Мобильный drawer со списком агентов
   const [listOpen, setListOpen] = useState(false);
@@ -456,7 +436,9 @@ export default function AgentEditor({ onBack }: { onBack: () => void }) {
               </Field>
 
               {/* System tools — always on */}
+              {/* WP-R2a: вложенные <label> чекбоксов + multi-control → обёртка <div> */}
               <Field
+                as="div"
                 label="Инструменты системы"
                 dirty={isDirty("disabledTools")}
                 help="Инструменты протокола работы проекта. Заблокированные отключить нельзя; ask_user можно выключить, чтобы запретить агенту задавать вопросы пользователю."
@@ -501,7 +483,9 @@ export default function AgentEditor({ onBack }: { onBack: () => void }) {
               </Field>
 
               {/* Plan management tools — separate group */}
+              {/* WP-R2a: см. выше — multi-control с вложенными label */}
               <Field
+                as="div"
                 label="Инструменты планирования"
                 dirty={isDirty("disabledTools")}
                 help="Инструменты для создания и управления планами задач."
@@ -529,7 +513,10 @@ export default function AgentEditor({ onBack }: { onBack: () => void }) {
               </Field>
 
               {/* PI tools — grouped, master checkbox per group */}
+              {/* WP-R2a: внутри — кнопка «⟳ Обновить» и мастер-чекбоксы групп:
+                  outer-<label> ловил бы клик по подписи в refreshTools() → <div> */}
               <Field
+                as="div"
                 label="Инструменты PI"
                 dirty={isDirty("disabledTools")}
                 help="Галочки — дельта запретов к серверному дефолтному denylist'а. Снимите галочку, чтобы отключить инструмент или группу целиком; пустая дельта = серверный дефолт применяется (инструменты из него «разрешить» здесь нельзя)."
@@ -690,7 +677,10 @@ export default function AgentEditor({ onBack }: { onBack: () => void }) {
               </Field>
 
               {/* Forget session after step */}
+              {/* WP-R2a: children — собственный <label> чекбокса; вложенный label
+                  невалиден → обёртка <div> */}
               <Field
+                as="div"
                 label="Забывать сессию после завершения шага"
                 dirty={isDirty("forgetSessionAfterStep")}
                 help={
@@ -709,7 +699,13 @@ export default function AgentEditor({ onBack }: { onBack: () => void }) {
               </Field>
 
               {/* System Prompt */}
-              <Field label="Системный промпт (AGENT.md)" dirty={isDirty("systemPrompt")}>
+              {/* WP-R2a: MarkdownEditor содержит кнопки табов до textarea — клик по
+                  подписи активировал бы первую кнопку → обёртка <div> */}
+              <Field
+                as="div"
+                label="Системный промпт (AGENT.md)"
+                dirty={isDirty("systemPrompt")}
+              >
                 <MarkdownEditor
                   value={data.systemPrompt}
                   onChange={(text: string) => updateField("systemPrompt", text)}

@@ -4,6 +4,7 @@ import PageHeader from "./components/PageHeader";
 import { Field } from "./components/Field";
 import { SectionFiles } from "./components/SectionFiles";
 import MarkdownEditor from "./components/MarkdownEditor";
+import { useDirtyFormGuard } from "./hooks/useDirtyFormGuard";
 import { borderClass } from "./utils/style";
 
 interface SkillFileEntry {
@@ -114,30 +115,9 @@ export default function SkillsPage({ onBack }: { onBack: () => void }) {
       isDirty("files"))
   );
 
-  /** Запустить действие с защитой от потери изменений. */
-  const guardedAction = (action: () => void) => {
-    if (anyDirty) {
-      const ok = window.confirm(
-        "Есть несохранённые изменения.\nЕсли вы уйдёте сейчас, внесённые данные будут потеряны.\n\nПродолжить?"
-      );
-      if (!ok) return;
-      action();
-    } else {
-      action();
-    }
-  };
-
-  // Защита при закрытии вкладки/окна
-  useEffect(() => {
-    const handler = (e: BeforeUnloadEvent) => {
-      if (anyDirty) {
-        e.preventDefault();
-        e.returnValue = "";
-      }
-    };
-    window.addEventListener("beforeunload", handler);
-    return () => window.removeEventListener("beforeunload", handler);
-  }, [anyDirty]);
+  // L10/WP-R2e: общий dirty-guard-хук (beforeunload + confirm на уходе) —
+  // замена локальной копии guardedAction + beforeunload-эффекта, поведение 1-в-1.
+  const { guard: guardedAction } = useDirtyFormGuard(anyDirty);
 
   const updateField = <K extends keyof SkillDetail>(key: K, value: SkillDetail[K]) => {
     setData((prev) => (prev ? { ...prev, [key]: value } : prev));
@@ -432,6 +412,7 @@ export default function SkillsPage({ onBack }: { onBack: () => void }) {
 
               {/* Body */}
               <Field
+                as="div" /* WP-R2a: MarkdownEditor с кнопками табов — клик по подписи активировал бы первую кнопку */
                 label="Тело навыка (SKILL.md)"
                 dirty={isDirty("body")}
                 help="Детальные инструкции, которые агент получит и должен выполнять. Markdown поддерживается — переключайтесь между редактором и предпросмотром."

@@ -72,6 +72,17 @@ export default function LearningPage({ api, onBack }: Props) {
   activeSessionRef.current = activeSession;
   const runningAgentIdRef = useRef<string | null>(null);
   runningAgentIdRef.current = runningAgentId;
+  // WP-R2f#3: свежий снапшот списка сессий — kebab-хендлер удаления читает его,
+  // а не closure-значение рендера, в котором открылось меню.
+  const sessionsRef = useRef<TrainingSession[]>([]);
+  sessionsRef.current = sessions;
+  /**
+   * WP-R2f#3: флаг явного выбора (удаление сессии → навигация на next).
+   * undefined — не установлен; null — «выбрана ничего»; строка — id сессии.
+   * Потребляется в loadSessions: priority-логика авто-reselect не должна
+   * перебить CHOICE, сделанный руками пользователя до hashchange.
+   */
+  const explicitSelectRef = useRef<string | null | undefined>(undefined);
 
   // Refs
   // Таймер скрытия ошибки: Previous сбрасывал бы НОВУЮ ошибку — гасим предыдущий
@@ -152,10 +163,18 @@ export default function LearningPage({ api, onBack }: Props) {
       fetchContextSizes().then((s) => setSessionSizes(s));
 
       // Selection priority:
+      // 0. WP-R2f#3: явный выбор пользователя (флаг из kebab-меню удаления)
+      //    перекрывает priority-логику — иначе auto-reselect мог выбрать ДРУГУЮ
+      //    сессию, чем та, что пользователь только что явно оставил/открыл.
       // 1. If URL specifies a session ID, select it
       // 2. Otherwise, select first open (non-completed) session
       // 3. Otherwise, select most recent session by last activity
-      if (targetSessionId) {
+      if (explicitSelectRef.current !== undefined) {
+        const wanted = explicitSelectRef.current;
+        explicitSelectRef.current = undefined; // одноразовый флаг
+        const chosen = wanted ? sessList.find((x) => x.id === wanted) ?? null : null;
+        if (chosen) setActiveSession(chosen);
+      } else if (targetSessionId) {
         const target = sessList.find((s) => s.id === targetSessionId);
         if (target) setActiveSession(target);
       } else {
@@ -569,18 +588,28 @@ export default function LearningPage({ api, onBack }: Props) {
                     // WP-G/M7: логика выбора следующей сессии — ЧИСТАЯ, до setSessions.
                     // Раньше внутри setSessions-апдейтера вызывались setActiveSession и
                     // мутация window.location.hash (side-effects в updater'е).
-                    const remaining = sessions.filter((x) => x.id !== s.id);
+                    // WP-R2f#3: список берём из sessionsRef (свежий снапшот), а не из
+                    // closure рендера меню; переход по hash — только если целевой hash
+                    // отличается от текущего (иначе hashchange/loadSessions не нужны —
+                    // состояние уже выставлено явно); перед навигацией ставим флаг
+                    // явного выбора, чтобы priority-логика последующего loadSessions
+                    // не перетянула активную сессию на другую.
+                    const remaining = sessionsRef.current.filter((x) => x.id !== s.id);
                     const next =
                       remaining.length === 0
                         ? null
                         : remaining.find((x) => x.status !== "completed") ?? remaining[0];
                     setSessions(remaining);
                     setActiveSession(next);
-                    window.location.hash = next
+                    const targetHash = next
                       ? `#/training/${next.id}`
                       : currentAgentId
                         ? `#/training/${currentAgentId}`
                         : "#/agents";
+                    if (window.location.hash !== targetHash) {
+                      explicitSelectRef.current = next?.id ?? null;
+                      window.location.hash = targetHash;
+                    }
                   }}
                   className="block w-full px-3 py-2 text-left text-sm text-red-400 hover:bg-slate-700 last:rounded-b-lg"
                 >

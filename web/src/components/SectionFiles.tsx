@@ -20,8 +20,10 @@ export function SectionFiles({
   content: (file: { filename: string; content: string }, index: number) => React.ReactNode;
   help?: string;
 }) {
+  // WP-R2a: multi-control (кнопки удаления/добавления, редакторы внутри) → обёртка <div>,
+  // иначе клик по подписи активирует первую кнопку («+ Добавить файл» / «✕»).
   return (
-    <Field label={title} dirty={dirty} help={help}>
+    <Field as="div" label={title} dirty={dirty} help={help}>
       <div className={`space-y-3 rounded-lg border bg-slate-900/50 p-3 ${borderClass(dirty)}`}>
         {files.length === 0 && <p className="text-xs text-slate-500">Нет файлов</p>}
         {files.map((f, i) => (

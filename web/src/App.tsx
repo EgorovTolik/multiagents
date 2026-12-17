@@ -76,6 +76,10 @@ export default function App() {
   const archive = useArchiveState();
   const recovery = useRecoveryState();
   const plans = usePlansState();
+  /** WP-R2d: свежий снапшот plans на момент render — откат optimistic-патча
+   * (handlePlanStepStatus) читает ТЕКУЩЕЕ дерево из ref, а не из stale-closure. */
+  const plansRef = useRef(plans);
+  plansRef.current = plans;
 
   const { toasts, notify, dismiss } = useToasts();
 
@@ -215,8 +219,14 @@ export default function App() {
         );
         if (!res.ok) throw new Error(await errorFromResponse(res));
       } catch (e) {
-        // Откат optimistic-обновления
-        plans.patchSteps(ctxId, setStepStatusInTree(plan.steps ?? [], stepId, prevStatus));
+        // WP-R2d: откат optimistic-обновления — против ТЕКУЩЕГО дерева (ref-снапшот),
+        // а не stale `plan.steps` из closure: за время pending-запроса plan_updated мог
+        // принести чужие успешные правки — стэкование их затирало бы. Ставим назад
+        // ТОЛЬКО статус нашего шага, остальное дерево остаётся текущим.
+        const current = plansRef.current.plans[ctxId];
+        if (current && current.id === plan.id) {
+          plans.patchSteps(ctxId, setStepStatusInTree(current.steps ?? [], stepId, prevStatus));
+        }
         notify(`Не удалось обновить статус шага: ${describeError(e)}`, { sticky: true });
       }
     },
@@ -300,7 +310,7 @@ export default function App() {
     const analyzedCtxId = route.replace("#/mistakes/", "");
     return (
       <>
-        <MistakesPage analyzedCtxId={analyzedCtxId} api={api} agents={agents} />
+        <MistakesPage analyzedCtxId={analyzedCtxId} api={api} agents={agents} notify={notify} />
         {wsFeedback}
       </>
     );
@@ -369,6 +379,7 @@ export default function App() {
             onAbort={() => api.send({ type: "abort", ctxId: activeCtx.id })}
             onOpenSidebar={() => setSidebarOpen(true)}
             onOpenRecoveryModal={() => setRecoveryModalOpen(true)}
+            notify={notify}
           />
         ) : (
           <div className="flex flex-1 items-center justify-center p-4">

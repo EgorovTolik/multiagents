@@ -164,6 +164,13 @@ export type ConnStatus = "connected" | "connecting" | "disconnected";
  * на прод-сервере — тот же :3000. Сервер принимает upgrade только на pathname `/ws`.
  * WP-B/C1: если сервер требует токен (authToken в его config.json), подставляем `?token=***
  * (вызывается после initAuthToken(), иначе токен ещё неизвестен).
+ *
+ * ⚠️ Exposure `?token=*** в WS-url (отчётность rerun #35 / N9, отложена из R1b сюда):
+ * shared-token оказывается в URL соединения — а это access-логи сервера/реверс-прокси,
+ * история браузера, потенциально Referer при переходах со страницы с ws-ресурсами.
+ * Смягчения: страница на hash-роутинге, ?token= из адресной строки вычищается
+ * adoptUrlToken() (replaceState) сразу при старте; для non-loopback bind рекомендуется
+ * auth.allowedOrigins + TLS и ротация токена. Подробнее — README, раздел «Безопасность».
  */
 export function wsUrl(): string {
   const proto = location.protocol === "https:" ? "wss" : "ws";
@@ -180,6 +187,8 @@ export function wsUrl(): string {
 
 let cachedToken: string | null = null; // null = ещё не получали или токена нет
 let authInit: Promise<void> | null = null;
+/** WP-R2c/D3: токен уже подхвачен из ?token= URL страницы (имеет приоритет над bootstrap). */
+let urlTokenAdopted = false;
 
 /** Idempotent+cached получение токена с сервера (bootstrap). Ошибки сети не фатальны. */
 export function initAuthToken(): Promise<string | null> {
@@ -203,23 +212,75 @@ export function currentAuthToken(): string | null {
   return cachedToken || null;
 }
 
+/**
+ * WP-R2c: инвалидация кэша токена — он протух, если сервер включил/ротировал auth
+ * после загрузки вкладки. Следующий initAuthToken() выполнит bootstrap заново,
+ * wsUrl()/fetchWithToken() синхронно подхватят новый токен.
+ */
+export function invalidateAuthToken(): void {
+  cachedToken = null;
+  authInit = null;
+}
+
+/**
+ * WP-R2c/D3 (LAN-сценарий): adoption `?token=*** из URL страницы при старте.
+ * Non-loopback клиент не получает токен от bootstrap (Host ∉ allowlist) — единственный
+ * способ авторизоваться. После adoption токен вычистить из адресной строки через
+ * history.replaceState (hash и прочие query-параметры сохраняются); НЕ логируется.
+ * Bootstrap после adoption пропускается (authInit помечен resolved): иначе LAN-клиент
+ * затирал бы рабочий URL-токен на null.
+ */
+export function adoptUrlToken(): void {
+  if (urlTokenAdopted) return;
+  urlTokenAdopted = true;
+  let u: URL;
+  try {
+    u = new URL(window.location.href);
+  } catch {
+    return;
+  }
+  const t = u.searchParams.get("token");
+  if (!t) return;
+  u.searchParams.delete("token");
+  window.history.replaceState(null, "", `${u.pathname}${u.search}${u.hash}`);
+  cachedToken = t;
+  authInit = Promise.resolve();
+}
+
 /** Синхронные auth-заголовки для прямых fetch() в компонентах (для WP-G). */
 export function authHeader(): Record<string, string> {
   const t = currentAuthToken();
   return t ? { "X-Token": t } : {};
 }
 
-/**
- * fetch с авто-bootstrap токена и заголовком X-Token — использовать ВМЕСТО голого
- * fetch() для всех REST-вызовов /api/* (иначе при включённом auth будет 401).
- */
-export async function apiFetch(url: string, init?: RequestInit): Promise<Response> {
-  await initAuthToken();
+/** fetch с подстановкой актуального X-Token (синхронно из кэша). */
+async function fetchWithToken(url: string, init?: RequestInit): Promise<Response> {
   const t = currentAuthToken();
   if (!t) return fetch(url, init);
   const headers = new Headers(init?.headers);
   headers.set("X-Token", t);
   return fetch(url, { ...init, headers });
+}
+
+/**
+ * fetch с авто-bootstrap токена и заголовком X-Token — использовать ВМЕСТО голого
+ * fetch() для всех REST-вызовов /api/* (иначе при включённом auth будет 401).
+ *
+ * WP-R2c: 401-инвалидация. Кэшированный токен протухает при ротации/включении auth
+ * на сервере — раньше вкладка клинилась до reload. Теперь при 401: сброс кэша →
+ * повторный bootstrap → повтор запроса РОВНО ОДИН раз (retry-ветка не рекурсивна —
+ * бесконечного цикла re-auth нет; второй 401 уходит вызывающему как есть). Все
+ * текущие вызовы шлют строковые тела — повторный send безопасен.
+ */
+export async function apiFetch(url: string, init?: RequestInit): Promise<Response> {
+  await initAuthToken();
+  const res = await fetchWithToken(url, init);
+  if (res.status === 401) {
+    invalidateAuthToken();
+    await initAuthToken();
+    return fetchWithToken(url, init);
+  }
+  return res;
 }
 
 /** Лимит offline-outbox: старше — отбрасываем с warn (см. useServer.send). */
@@ -382,7 +443,11 @@ export function useServer(
       setStatus("connecting");
       const ws = new WebSocket(wsUrl());
       wsRef.current = ws;
+      // Открывался ли сокет хоть раз — для WP-R2c: close до первого onopen при
+      // заданном токене = вероятный auth-reject (сервер ротировал/включил auth).
+      let everOpened = false;
       ws.onopen = () => {
+        everOpened = true;
         if (!closed) setStatus("connected");
         attempt = 0; // успешный коннект — сброс backoff
         flushOutbox(ws);
@@ -396,9 +461,21 @@ export function useServer(
         if (!closed) setStatus("disconnected");
         // Экспоненциальный backoff: 1s→2s→4s→…→30s.
         if (!closed) {
+          // WP-R2c: реконнект после неудачной авторизации (сокет не открывался) —
+          // инвалидировать кэш, чтобы перед следующей попыткой bootstrap выдал
+          // свежий токен. Иначе реконнекты и apiFetch вечно получают 401 от устаревшего
+          // токена (вкладка клинилась до reload). Close после успешного onopen
+          // (обычный разрыв) кэш не трогает — лишний bootstrap не нужен.
+          if (!everOpened && currentAuthToken()) invalidateAuthToken();
           const delay = nextReconnectDelayMs(attempt);
           attempt += 1;
-          timer = setTimeout(connect, delay);
+          // Перед каждой попыткой реконнекта резолвим initAuthToken(): при
+          // инвалидации это свежий bootstrap, иначе — мгновенный resolve из кэша.
+          timer = setTimeout(() => {
+            void initAuthToken().then(() => {
+              if (!closed) connect();
+            });
+          }, delay);
         }
       };
       ws.onerror = () => {

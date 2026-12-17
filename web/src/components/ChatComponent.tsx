@@ -59,6 +59,8 @@ export interface ChatComponentProps {
   showAgentInfo?: boolean;
   /** Открытие сайдбара контекстов (мобильный ☰). Не задан → кнопка скрыта. */
   onOpenSidebar?: () => void;
+  /** Тост-канал (WP-R2e/L6): «Скопировано» в строках + тост offline-очереди. */
+  notify?: (text: string) => void;
 }
 
 export function ChatComponent({
@@ -90,6 +92,7 @@ export function ChatComponent({
   onClose,
   showAgentInfo = true,
   onOpenSidebar,
+  notify,
 }: ChatComponentProps) {
   // WP-G/H2: скролл/строки/lightbox/handleSend — общий ChatSurface + хуки ChatCore.
   const inputAutoFocus = useAutoFocusInput(runningAgentId, input);
@@ -102,6 +105,7 @@ export function ChatComponent({
     onInputChange,
     setSentText,
     setAttachedFiles,
+    notify,
   });
 
   // ─── Имя агента по ID ─────────────────────────────────────────────────────
@@ -172,8 +176,9 @@ export function ChatComponent({
             placeholder={`Сообщение для: ${agentName(context.activeAgentId)}`}
             disabled={
               (input.trim() === "" && attachedFiles.length === 0) ||
-              sentText !== null ||
-              api.status !== "connected"
+              // WP-R2b/D1: при !connected отправка НЕ блокируется — сообщение уйдёт
+              // в offline-outbox и встанет в очередь (тост даёт useChatSend)
+              sentText !== null
             }
             sentText={sentText}
             skills={skills}
@@ -183,6 +188,7 @@ export function ChatComponent({
             autoFocus={inputAutoFocus}
           />
         }
+        notify={notify}
       />
     </div>
   );

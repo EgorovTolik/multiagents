@@ -68,34 +68,44 @@ server tsc 0 · vitest 391/391 · eslint 0/0 · план-менеджер 78/78 
 
 ## Wave R2 — фронтенд
 
-### WP-R2a · Field.tsx: label только для single-control 🟠
-- `<label>` → условно: если children — один контрол, обёртка сохраняется; иначе `<div>` + явный `htmlFor/id` где нужно. Починить: SectionFiles (клик по «Нет файлов» → ложное «+ Добавить»), AgentEditor «Инструменты PI» (ложный refreshTools), вложенные label
+### WP-R2a · Field.tsx: label только для single-control 🟠 — ✅ ЗАВЕРШЁН
+- Фикс: проп `as?: "label" | "div"` (дефолт `"label"`) — implicit-ассоциация сохранена для всех single-control вызовов (SettingsPage и большинство полей не тронуты); multi-control переведены на `as="div"` (визуально идентично, `className="block"`)
+- Переведены на `as="div"`: SectionFiles (покрывает правила/навыки AgentEditor + доп. файлы SkillsPage), секции инструментов AgentEditor («Инструменты системы»/«Планирования»/«PI» — вложенные label + кнопка «⟳ Обновить»), «Забывать сессию…» (вложенный label), поля с MarkdownEditor (кнопки табов «Редактор»/«Предпросмотр» — labelable-потомки до textarea; AgentEditor «Системный промпт», SkillsPage «Тело навыка»)
+- Примечание: htmlFor/генерируемые id не потребовались — дефолтная implicit-ассоциация работает для одиночных контролов
 - Зона: `web/src/components/Field.tsx` (+ вызовы при необходимости id), смоук кликов браузером
+- **Итог:** гейты web tsc 0 / eslint 0-0 / build OK
 
-### WP-R2b · Offline-send по D1 🟠
-- ChatCore `useChatSend`: убрать молчаливый early-return; `!connected` → api.send (уйдёт в outbox) + тост «Нет соединения — сообщение в очереди»; поправить комментарий
+### WP-R2b · Offline-send по D1 🟠 — ✅ ЗАВЕРШЁН
+- ChatCore `useChatSend`: молчаливый early-return убран; `!connected` → тот же путь onSend → api.send(useServer) → offline-outbox + flush при reconnect; sentText ставится на обоих путях (сброс по message_received), плюс тост «Нет соединения — сообщение в очереди» через новый опциональный notify-проп (L6-канал)
+- Комментарий/док useChatSend и UseChatSendOptions.connected поправлены под фактическое поведение
+- Нюанс: кнопка InputArea при !connected остаётся disabled (зона параллельного агента не тронута) — offline-отправка достижима через Enter; повторные попытки блокирует sentText-guard до подтверждения сервера (тост фактически разовый на сообщение)
 - Зона: `web/src/components/ChatCore.tsx`, при необходимости `web/src/api.ts`
 
-### WP-R2c · Auth-токен: инвалидация при 401 + ?token= 🔶
-- `api.ts`: `initAuthToken` кэш инвалидировать при 401 (fetch) и при ошибке авторизации WS → повтор bootstrap / re-auth; `?token=*** из URL страницы при старте (D3 LAN-сценарий), затем history.replaceState
-- Зона: `web/src/api.ts`, точка инициализации в App/main
+### WP-R2c · Auth-токен: инвалидация при 401 + ?token= 🔶 — ✅ ЗАВЕРШЁН
+- `api.ts`: экспорт `invalidateAuthToken()` (сброс cachedToken+authInit); `apiFetch` при 401 → инвалидация → повторный bootstrap → повтор запроса РОВНО один раз (retry-ветка не рекурсивна — цикла re-auth нет); WS-reconnect: close до первого onopen при токене → инвалидация кэша, перед каждой попыткой реконнекта резолвится initAuthToken() (свежий bootstrap); обычный разрыв после успешного onopen кэш не трогает
+- `?token=` adoptUrlToken() (новый экспорт api.ts) — вызов в main.tsx до рендера: токен из location.search → кэш, history.replaceState вычищает из URL (hash сохранён), токен не логируется; bootstrap после adoption пропускается (иначе LAN-клиент затёр бы рабочий токен на null)
+- Комментарий про exposure `?token=*** в WS-url добавлен к wsUrl() (отчётность R1b/rerun #35)
+- Зона: `web/src/api.ts`, `web/src/main.tsx`
 
-### WP-R2d · Optimistic-откат статуса шага 🔶
-- `App.tsx handlePlanStepStatus`: откат патчить **текущее** дерево (functional update / ref-снапшот на момент ошибки), не stale `plan.steps` из closure
+### WP-R2d · Optimistic-откат статуса шага 🔶 — ✅ ЗАВЕРШЁН
+- `App.tsx handlePlanStepStatus`: добавлен `plansRef` (latest-ref снапшот usePlansState, паттерн как в LearningPage WS-handler); catch-откат читает ТЕКУЩЕЕ дерево из ref (`current.steps`), патчит `setStepStatusInTree` только статусом своего шага; guard `current.id === plan.id` — если план за pending-запрос был заменён/удалён, откат пропускается (серверное состояние приедет по plan_updated)
+- Чужие успешные правки, прилетевшие между кликом и ошибкой, больше не затираются
 - Зона: `web/src/App.tsx`
+- **Итог:** гейты web tsc 0 / eslint 0-0 / build OK
 
-### WP-R2e · L6/L7/L10 пакет 🔷
-- L6: прокинуть реальный `notify` (useToasts) в ChatSurface/SimpleChat вместо NOOP («Скопировано»)
-- L7: SimpleChat автоскролл с positional-guard (не тянуть вниз, если пользователь прокрутил вверх)
-- L10: хук `useDirtyFormGuard` (beforeunload+confirm) → AgentEditor/SettingsPage/SkillsPage
-- Зона: `web/src/components/{ChatCore,SimpleChat}.tsx`, новый `web/src/hooks/useDirtyFormGuard.ts`, 3 страницы
+### WP-R2e · L6/L7/L10 пакет 🔷 — ✅ ЗАВЕРШЁН
+- **L6:** реальный toast-канал (App useToasts) прокинут notify-пропом: App→ChatComponent→ChatSurface/useChatSend и App→MistakesPage→SimpleChat/FlowManagerChat (опциональный проп, default NOOP — поведение без провайдера не меняется). Кнопка «Копировать» в MessageRow даёт тост на всех чатах; ToastContainer уже рендерится на всех роутах (wsFeedback)
+- **L7:** SimpleChat автоскролл с позиционным guard'ом: stickBottomRef (порог 120px) обновляется onScroll пользователя, эффект скроллит только «прижатый к низу»; старт — прижат (история грузится снизу); пользователь, читающий историю сверху, больше не утягивается вниз
+- **L10:** новый хук `web/src/hooks/useDirtyFormGuard.ts` (`useDirtyFormGuard(dirty, confirmText?)` → `{ guard }`): beforeunload preventDefault+returnValue (слушатель живёт только при dirty) + guard(action) с confirm — семантика 1-в-1 со старыми guardedAction; AgentEditor/SkillsPage — дефолтный текст, SettingsPage — свой короткий (как было); saved-state/anyDirty-логика страниц не тронута
+- Зона: `web/src/components/{ChatCore,SimpleChat,ChatComponent,FlowManagerChat}.tsx`, новый `web/src/hooks/useDirtyFormGuard.ts`, 3 страницы (+ точечная прокидка MistakesPage.tsx/App.tsx/main.tsx)
 
-### WP-R2f · Мелочи фронта 🔷
-- FlowManagerChat dead-prop `ctxId` (rerun #17) — убрать из интерфейса или использовать реально
-- MessageRow key: tiebreaker index/counter при коллизии ts+role+hash (rerun #15) + «内容的-хэш» → по-русски (#36)
-- LearningPage delete-session ordering: после setActiveSession не гонять loadSessions дважды (redundant hashchange); stale-sessions-closure → ref (#16)
-- Trailing newlines (~5 файлов) (#42)
+### WP-R2f · Мелочи фронта 🔷 — ✅ ЗАВЕРШЁН
+- FlowManagerChat dead-prop `ctxId` (rerun #17): prop убран из `FlowManagerChatProps` и из вызова MistakesPage (компонент его не читал; synthetic-ctx для ChatHeader остаётся внутри компонента — session id через другие props недоступен, показывать его в header негде без нового prop-потока)
+- MessageRow key (rerun #15/#36): в контентный fallback-ключ добавлен индекс среди siblings (`-${index}`, параметр `_index` → `index`; вызывающие ChatCore уже прокидывают row.index/headIndex) — коллизия двух одинаковых сообщений в одну мс исключена; комментарий «内容的-хэш» → «Хэш содержимого», tiebreaker задокументирован. Нюанс: индекс — доп. суффикс контентного ключа, positional-прилипание WP-G/L1 не возвращается (msgId/id-ветки приоритетнее)
+- LearningPage delete-session (#16): kebab-handler читает список из `sessionsRef` (latest-ref, как activeSessionRef); целевой hash вычисляется и присваивается только если отличается от текущего (иначе setState уже выставил состояние явно, лишний hashchange/loadSessions не гоняется); перед навигацией ставится одноразовый флаг `explicitSelectRef` — loadSessions потребляет его ДО priority-логики авто-reselect (выбирает именно явно выбранную сессию или ничего), перебивание чужой/другой сессии исключено
+- Trailing newlines (#42): добавлены финальные переводы строк — `run.sh`, `system/01-working-directory.md`, `system/30-handoff-files.md`, 10 × `agents/*/config.json` (JSON валидность проверена)
 - Зона: `web/src/**`
+- **Итог:** гейты web tsc 0 / eslint 0-0 / build OK
 
 ---
 
