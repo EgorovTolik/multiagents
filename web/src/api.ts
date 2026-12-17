@@ -507,8 +507,11 @@ export function useServer(
       let everOpened = false;
       ws.onopen = () => {
         everOpened = true;
-        // iter4 #3: успешный коннект обнуляет streak close-before-open.
+        // iter4 #3 (итер. #5 #1): успешный коннект обнуляет streak close-before-open
+        // И взводит rebootstrap-право заново — иначе вторая ротация токена за сессию
+        // клинила бы WS-реконнект до ручного reload (episodeReauthDone остался true).
         closeBeforeOpenStreak = 0;
+        episodeReauthDone = false;
         if (!closed) setStatus("connected");
         attempt = 0; // успешный коннект — сброс backoff
         flushOutbox(ws);

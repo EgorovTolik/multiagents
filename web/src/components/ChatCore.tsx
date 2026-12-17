@@ -106,17 +106,18 @@ export function useChatSend({
 
   // iter4 #9: watchdog sentText — если при ТОКЩЕМ connected sentText держится
   // дольше SENT_TEXT_ACK_TIMEOUT_MS без сброса по message_received/assistant_end,
-  // значит ack не придёт никогда → тост-предупреждение (sentText намеренно НЕ
-  // сбрасываем: composer-guard остаётся, пользователь видит состояние). Offline-
-  // логика не конфликтует: таймер живёт только пока connected=true; при разрыве
-  // cleanup гасит его, после реконнекта эффект перезапускается с нуля.
+  // значит ack не придёт никогда → тост + РАЗБЛОКИРОВКА композера (sentText=null):
+  // раньше sentText-guard держал input навсегда без пути восстановления (итер. #5).
+  // Offline-логика не конфликтует: таймер живёт только пока connected=true; при
+  // разрыве cleanup гасит его, после реконнекта эффект перезапускается с нуля.
   useEffect(() => {
     if (!connected || sentText === null) return;
     const timer = setTimeout(() => {
-      notify?.("Сервер не подтвердил доставку");
+      setSentText(null);
+      notify?.("Сервер не подтвердил доставку — можно отправить повторно");
     }, SENT_TEXT_ACK_TIMEOUT_MS);
     return () => clearTimeout(timer);
-  }, [connected, sentText, notify]);
+  }, [connected, sentText, setSentText, notify]);
 }
 
 /** Автофокус поля ввода после завершения ответа агента (главный чат/обучение). */
