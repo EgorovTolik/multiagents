@@ -48,11 +48,14 @@
 
 | Файл | Роль |
 |------|------|
-| `server/src/runner.ts` | AgentRunner: глобальный мьютекс, handoff, watchdog, recovery, кастомные инструменты |
-| `server/src/registry.ts` | AgentRegistry: файловый регистр агентов (AGENT.md + config.json) |
+| `server/src/runner.ts` | AgentRunner: оркестрация хода агента, кастомные инструменты |
+| `server/src/mutex.ts` / `queue.ts` | Глобальный мьютекс и очередь сообщений |
+| `server/src/recovery-manager.ts` | Watchdog + восстановление цепочки (режимы router_agent/orchestrator_check) |
+| `server/src/registry.ts` | AgentRegistry: файловый регистр агентов + серверный дефолт-denylist инструментов |
 | `server/src/context-store.ts` | ContextStore: контексты как директории, maskPaths, messages.jsonl |
 | `server/src/index.ts` | Express + WebSocket: API, WS-протокол, статика |
-| `web/src/App.tsx` | Весь UI: sidebar, чат, стрим, lightbox, файлы, мобильный drawer |
+| `server/src/auth.ts` | Auth WS/REST: Origin-check + опциональный токен |
+| `web/src/App.tsx` | UI: sidebar, чат, стрим, lightbox, файлы, мобильный drawer |
 | `web/src/api.ts` | WebSocket-клиент, типы сообщений |
 
 ## Структура проекта
@@ -60,20 +63,28 @@
 ```
 multiagents/
 ├── config.json              # Глобальная конфигурация (модель, порт)
-├── agents/                  # Регистр агентов (файловая система)
+├── agents/                  # Регистр агентов (файловая система) — 11 агентов
 │   ├── orchestrator/        #   Оркестратор (маршрутизация)
-│   │   ├── AGENT.md         #   Системный промпт
-│   │   └── config.json      #   Название, инструменты
-│   ├── agent-creator/       #   Агент-создатель (CRUD агентов)
-│   ├── code-worker/         #   Кодовый исполнитель
-│   ├── code-reviewer/       #   Код-ревьюер
-│   ├── web-researcher/      #   Веб-исследователь (Chrome MCP)
-│   ├── feature-planner/     #   Планировщик фич
-│   └── git-manager/         #   Git-менеджер
-├── system/                  # Глобальные системные файлы (инжект в каждого агента)
+│   ├── chain-router/       #   Маршрутизатор (recovery-роутинг при обрыве цепочки)
+│   ├── agent-creator/      #   Агент-создатель (CRUD агентов)
+│   ├── code-worker/        #   Кодовый исполнитель
+│   ├── code-reviewer/      #   Код-ревьюер
+│   ├── deployer/           #   Публикатор артефактов (SSH)
+│   ├── feature-planner/    #   Планировщик фич
+│   ├── flow-manager/       #   Менеджер потока обучения (mistakes)
+│   ├── git-manager/        #   Git-менеджер
+│   ├── team-manager/       #   Менеджер команды агентов
+│   └── web-researcher/     #   Веб-исследователь (Chrome MCP)
+├── system/                  # Глобальные системные файлы — 9 файлов (инжект в каждого агента)
 │   ├── 00-environment.md    #   Окружение, рабочая директория, пользователь
+│   ├── 01-working-directory.md # Термины рабочей директории контекста
+│   ├── 05-agent-list.md     #   Список агентов системы
 │   ├── 10-file-links.md     #   Правила ссылок на файлы
-│   └── 20-ask-user.md       #   Инструкция по ask_user
+│   ├── 15-links.md          #   Правила markdown-ссылок
+│   ├── 20-ask-user.md       #   Инструкция по ask_user
+│   ├── 25-self-skills.md    #   Навыки агента
+│   ├── 30-handoff-files.md  #   Протокол route_to_agent (task/result-файлы)
+│   └── 35-shared-store.md   #   Общее хранилище артефактов
 ├── contexts/                # Контексты задач (создаются в рантайме)
 │   └── <ctxId>/
 │       ├── context.json     #   Метаданные (активный агент, цепочка, handoffs)
@@ -81,6 +92,8 @@ multiagents/
 │       ├── files/           #   Прикреплённые файлы пользователя
 │       └── ...              #   Рабочие файлы агентов
 ├── previews/                # Превью файлов для UI (вне контекстов)
+├── components/
+│   └── plan-manager/        # Компонент планирования (@multiagents/plan-manager, npm-link в server)
 ├── server/
 │   └── src/
 │       ├── index.ts         # Express + WS сервер
@@ -134,9 +147,9 @@ multiagents/
 ### Восстановление цепочки
 
 Если агент «в цепочке» (запущен handoff'ом) завершил ход без `route_to_agent`:
-1. Сервер запускает оркестратора с промптом «Цепочка прервалась — проверь»
-2. Оркестратор решает: завершить задачу / передать дальше / спросить пользователя
-3. Максимум 2 восстановления на цепочку
+1. По умолчанию (`recoveryMode: "router_agent"`) задачу принимает **chain-router** — лёгкий маршрутизатор, который решает: завершить / передать дальше / спросить пользователя; если chain-router не справился — fallback на оркестратора (`orchestrator_check`)
+2. Альтернативный режим `orchestrator_check` — автопроверку сразу делает оркестратор
+3. Лимит восстановлений на цепочку — `maxRecoveries` (по умолчанию 2, настраивается в `config.json` и UI)
 
 ## WS-протокол
 
@@ -180,10 +193,15 @@ multiagents/
 
 | Инструмент | Доступен | Описание |
 |------------|----------|----------|
-| `route_to_agent` | Все (кроме agent-creator) | Маршрутизация задачи другому агенту |
+| `route_to_agent` | Все (кроме agent-creator) | Маршрутизация задачи другому агенту (создаёт task/result-файлы) |
 | `ask_user` | Все | Задать вопрос пользователю, ждать ответа |
-| `create_agent` | agent-creator | Создать нового агента |
-| `delete_agent` | agent-creator | Удалить агента (защита: orchestrator, agent-creator) |
+| `list_agents` | Все | Список агентов системы |
+| `artifact_store` / `notify` | Все | Общее хранилище артефактов / уведомление пользователю |
+| `list_skills` / `use_skill` | Все | Навыки (глобальные и личные) |
+| `create_plan`, `add_step`, `update_plan_step`, … (11 тулов) | Все | Планирование: планы, шаги, подпланы (`server/src/tools/`) |
+| `create_agent` / `delete_agent` | agent-creator | CRUD агентов (защита: orchestrator, agent-creator) |
+
+Инструменты pi-группы `subagents` отключены у всех агентов серверным дефолтным denylist'ом (`DEFAULT_AGENT_DISABLED_TOOLS` в `server/src/registry.ts`).
 
 ## Конфигурация
 
@@ -204,12 +222,16 @@ multiagents/
 ```json
 {
   "name": "Кодовый исполнитель",
-  "tools": ["read", "write", "bash", "route_to_agent", "ask_user"]
+  "model": "eac-basalt/Inkling 2 Mini",
+  "disabledTools": ["bash", "edit", "write"],
+  "forgetSessionAfterStep": false
 }
 ```
 
 - `name` — отображаемое имя (на русском)
-- `tools` — явный список разрешённых инструментов (кастомные должны быть в списке)
+- `description` — описание для роутинга оркестратора
+- `disabledTools` — **дельта** запретов к серверному дефолтному denylist'а; пусто = ровно серверный дефолт («разрешить» инструмент из дефолта нельзя)
+- `model` — своя модель агента (null/отсутствует = глобальная)
 
 ### `agents/<id>/AGENT.md`
 
@@ -235,6 +257,28 @@ npm install
 npm run dev
 # Сервер: http://localhost:3000 (WS + HTTP)
 # Vite HMR: http://localhost:5173 (прокси на 3000)
+
+# Быстрый перезапуск только сервера с синхронизацией plan-manager (см. AGENTS.md):
+./run.sh   # блокирующий; печатает «✅ Сервер успешно запущен»
+```
+
+### Проверки (CI-скрипты)
+
+```bash
+npm run typecheck   # tsc --noEmit: server + web
+npm run lint        # eslint: server + web
+npm test            # vitest: server + компоненты plan-manager
+```
+
+То же самое гоняет `.github/workflows/ci.yml` (GitHub Actions, job'ы server / plan-manager / web).
+
+### Pre-commit хук секретов (gitleaks)
+
+Хук версионирован в `.githooks/`, но git требует одноразовой локальной настройки после clone:
+
+```bash
+npm run setup-hooks    # = git config core.hooksPath .githooks
+brew install gitleaks  # если ещё не установлен (иначе хук предупредит и пропустит)
 ```
 
 ### Продакшен

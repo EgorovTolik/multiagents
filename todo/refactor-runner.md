@@ -1,74 +1,30 @@
-# Рефакторинг: Разбить runner.ts на модули
+# Рефакторинг runner.ts — ВЫПОЛНЕНО (основные модули выделены)
 
-**Статус:** запланировано  
-**Приоритет:** высокий  
-**Сложность:** средняя/высокая  
-**Зависимости:** нет
+**Статус:** ✅ выполнено (2026-12-17, Wave 1–3 код-ревью; WP-C/F дополняли)  
+**Исходная оценка:** `runner.ts` = 1797 строк, все ответственности в одном файле.
 
-## Обоснование
+## Что сделано
 
-`server/src/runner.ts` — 1797 строк кода, содержащий слишком много ответственности: мьютекс, очередь, handoff между агентами, watchdog, восстановление цепочки, регистрация провайдеров и моделей, миграция конфигов, инжиниринг навыков. Это затрудняет понимание, тестирование и поддержку.
+| План | Реальность |
+|------|------------|
+| MutexManager → `mutex.ts` | ✅ `server/src/mutex.ts` (+ `mutex.test.ts`) |
+| RecoveryEngine → `recovery.ts` | ✅ `server/src/recovery.ts` + `recovery-manager.ts` + `recovery-config.ts` (watchdog, detectIncompleteTask, промпты router_agent/orchestrator_check) |
+| ProviderRegistry → `providers.ts` | ✅ `server/src/providers.ts` (+ SSRF-guard в `ssrf-guard.ts`) |
+| SkillInjector → `skills-injector.ts` | ✅ `server/src/skills-injector.ts` |
+| QueueManager → `queue.ts` | ✅ `server/src/queue.ts` (+ `queue.test.ts`, dropForCtx при abort/delete — WP-C) |
+| Оркестрация в AgentRunner | ✅ `runner.ts` сокращён 1797 → ~804 строки; дополнительно вынесены `session-manager.ts`, `handoff-manager.ts`, `prompt-builder.ts`, `image-manager.ts`, `utils-runner.ts` |
 
-## Детальное описание работ
+Регрессий нет: покрытие vitest (~391 тест server) + смоук `./run.sh`.
 
-### 1. Выделить MutexManager
-- Создать `server/src/mutex.ts`
-- Перенести логику глобального мьютекса: `acquireAgent()`, `releaseAgent()`
-- Перенести очереди ожидания: `agentBusy`, `agentWaiters`
-- Публичный API: `acquire(agentId, ctxId)`, `release(agentId)`
+## Осталось (необязательный хвост)
 
-### 2. Выделить RecoveryEngine
-- Создать `server/src/recovery.ts`
-- Перенести логику восстановления цепочки:
-  - `detectIncompleteTask()` — обнаружение незавершённых задач
-  - `buildRecoveryPrompt()` — промпт для оркестратора при обрыве
-  - `buildRouterPrompt()` — промпт для chain-router
-  - `buildRouterFallbackPrompt()` — fallback-промпт
-  - `buildAutoRecoveryPrompt()` — автоматическое восстановление
-- Перенести конфигурацию: `RECOVERY_MODE`, `MAX_RECOVERIES`
-- Публичный API: `handleBrokenChain(ctx, agentId, task, lastMsg)`, `shouldRecover(ctx)`
+- Довести `runner.ts` до ≤500 строк (сейчас ~804): кандидаты на дальнейший вынос —
+  регистрация кастомных тулов и обработка входящих WS-сообщений. Приоритет низкий —
+  файл читаем, все тяжёлые подсистемы уже в отдельных модулях с тестами.
 
-### 3. Выделить ProviderRegistry
-- Создать `server/src/providers.ts`
-- Перенести логику регистрации провайдеров и моделей:
-  - `registerProjectProviders()`
-  - `fetchProviderModels()`
-  - `registerProviderModels()`
-  - `ensureModelRegistered()`
-  - `correctAgentModels()`
-- Перенести кэш: `knownModelIds`
-- Публичный API: `registerProviders(modelRuntime, providers)`, `ensureModel(spec)`
+## Критерии готовности исходного плана
 
-### 4. Выделить SkillInjector
-- Создать `server/src/skills-injector.ts`
-- Перенести логику инъекции навыков в промпт агента
-- Публичный API: `injectSkills(ctx, agentId, text)`
-
-### 5. Выделить QueueManager (опционально)
-- Перенести обработку очереди сообщений: `queue`, `dispatchQueue()`, `emitQueued()`
-- Можно объединить с MutexManager или оставить в AgentRunner
-
-### 6. Обновить AgentRunner
-- В `runner.ts` оставить только оркестрацию:
-  - `handleMessage()` — входная точка
-  - `run()` — запуск хода агента (вызывает MutexManager, SkillInjector, RecoveryEngine)
-  - Инициализация и координация всех модулей
-- Размер AgentRunner: не более 400-500 строк
-
-### 7. Обновить index.ts
-- Импорт обновлённых модулей
-- Инициализация в правильном порядке (ProviderRegistry перед AgentRunner)
-
-## Критерии готовности
-
-- [ ] `runner.ts` разбит на отдельные файлы
-- [ ] Каждый модуль имеет чёткий публичный API с документацией
-- [ ] Размер `runner.ts` ≤ 500 строк
-- [ ] Все существующие функции работают (ручной тест через UI)
-- [ ] Нет регрессий в поведении системы
-
-## Риски
-
-- Изменение порядка инициализации может сломать работу провайдеров
-- Циклические зависимости между модулями (следить за импортами)
-- Потеря контекста при разделении Map'ов состояния
+- [x] runner.ts разбит на отдельные файлы
+- [x] Чёткий публичный API модулей (юнит-тесты на mutex/queue/recovery/providers)
+- [~] Размер runner.ts ≤ 500 строк — 804 (частично; долг зафиксирован выше)
+- [x] Нет регрессий в поведении (тесты + ручное подтверждение через UI/run.sh)

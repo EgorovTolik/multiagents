@@ -14,7 +14,8 @@ interface AgentDetail {
   id: string;
   name: string;
   description: string;
-  /** Отключённые pi-инструменты (denylist). Всё, что не указано — включено. */
+  /** Дельта denylist'а агента. Пусто = применяется серверный дефолт denylist;
+   * «разрешить» инструмент из серверного дефолта через UI нельзя (WP-F). */
   disabledTools: string[];
   model: string | null;
   thinkingLevel: string | null;
@@ -531,7 +532,7 @@ export default function AgentEditor({ onBack }: { onBack: () => void }) {
               <Field
                 label="Инструменты PI"
                 dirty={isDirty("disabledTools")}
-                help="Всё, что установлено через `pi install`, включено по умолчанию. Снимите галочку, чтобы отключить инструмент или группу целиком."
+                help="Галочки — дельта запретов к серверному дефолтному denylist'а. Снимите галочку, чтобы отключить инструмент или группу целиком; пустая дельта = серверный дефолт применяется (инструменты из него «разрешить» здесь нельзя)."
               >
                 <div
                   className={`space-y-2 rounded-lg border bg-slate-900 p-3 ${borderClass(isDirty("disabledTools"))}`}

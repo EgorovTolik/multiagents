@@ -194,12 +194,27 @@
 ## Wave 4 — гигиена и завершение
 
 ### WP-H 🟢 CI / docs / мусор
+
+> **Статус: ✅ ЗАВЕРШЁН (2026-12-17).** Все пункты закрыты:
+> - **CI:** `.github/workflows/ci.yml` — 3 параллельных job'а: server (npm ci + link plan-manager → tsc --noEmit + vitest run), plan-manager (npm ci + npm test), web (npm ci → tsc + eslint + vite build). Node «26» — сверен с локальной v26.3.0 (пакеты: vite 6/vitest 5/ts 5.7 требуют ≥20). Root `package.json`: добавлены агрегаты `typecheck`/`lint`/`test` (+ `typecheck`-скрипты в server/web, `setup-hooks`); dev/build/start не тронуты.
+> - **Gitleaks pre-commit (W0.5):** gitleaks 8.30.1 установлен (brew). Механизм: версионируемый `.githooks/pre-commit` (скан staged-диффа `gitleaks protect --staged --redact`) + одноразовый `git config core.hooksPath .githooks` (`npm run setup-hooks`, задокументировано в README). Fail-open при отсутствии бинаря (не блокирует коммиты без gitleaks). Проверено: чистый индекс проекта → exit 0; песочный staged-приватный-ключ → exit 1 (блок). Без --no-verify легитимные коммиты не блокируются.
+> - **run.sh (контракт сохранён):** ротация лога server.log → .1..5 (*.log.* в .gitignore), остановка только процессов этого репозитория (PID-file /tmp/multiagents-server-<имя>.pid + pkill-фолбэк по паттерну с путём репозитория). Блокирующий запуск, npm link-синхронизация и «✅ Сервер успешно запущен» — на месте; перезапуск выполнен, WS-смоук (create_context → «Ответь одним словом: ок» → assistant_end → delete_context) — 10.0s OK.
+> - **Мусор удалён (всё gitignored, кроме отмеченного):** ma-model.mjs/ma-test*.mjs (3), server/ws-*.mjs (15 incl. .tmp), server/test/test_task_result_detection.sh (tracked — покрыт vitest: recovery.test.ts detectIncompleteTask; каталог server/test опустел и удалён).
+> - **Lint:** server eslint 0 errors / 0 warnings (prefer-const recovery-manager.ts; мёртвый eslint-disable в auth.ts убран).
+> - **AgentEditor label (хвост WP-F):** подсказки denylist переведены на дельта-семантику («пусто = серверный дефолт применяется», «разрешить из дефолта нельзя») + комментарий к типу AgentDetail.disabledTools.
+> - **Docs:** README.md актуализирован (11 агентов, 9 system-файлов, recoveryMode=router_agent по умолчанию + fallback orchestrator_check, tools-таблица с планированием/artifact_store/notify, конфиг agents = disabledTools-дельта вместо устаревшего allowlist tools, скрипты typecheck/lint/test/setup-hooks/run.sh); docs/project-overview.md — 11 агентов, 9 system-файлов, новые модули (mutex/queue/recovery-manager/auth/ssrf-guard/tools), ~6100 строк, режим recovery router_agent. todo/add-unit-tests.md и todo/refactor-runner.md переписаны в «выполнено» (391 тест; runner 1797→804, хвост ≤500 зафиксирован как необязательный долг).
+> - **Политика docs/ (решение принято и задокументировано):** `docs/` остаётся в .gitignore и как есть — локальная база знаний (review-отчёты содержат фрагменты ключей/токенов провайдеров!). Отслеживаемые 4 файла (mcp-access-for-agents, project-overview, testability-report, todo) живут потому, что уже в индексе git; README ссылается только на отслеживаемые/существующие страницы.
+> - **Финальный регресс:** server tsc 0 / eslint 0-0 / vitest 391/391; компонент 78/78; web tsc 0 / eslint 0-0 / build OK; root typecheck/lint OK; ./run.sh + WS-смоук OK.
+
+<details><summary>Исходный список WP-H</summary>
 - CI workflow (lint+tsc+vitest server, тесты компонента, build web) + root scripts
 - Lint-фикс `recovery-manager.ts:46 prefer-const`; run.sh: лог append + узкий pkill + PID-file
 - Удалить мусор: `ma-*.mjs`, `server/ws-*.mjs` (~12, включая .tmp), test_task_result_detection.sh
 - gitleaks pre-commit (W0.5)
 - Docs: политика `docs/` (игнор vs трекаются 4 файла vs ссылки из README); актуализировать README (13 агентов), PLAN-MANAGER.md, project-overview.md, todo.md; устаревшие todo/*-файлы
 - Незакоммиченные правки chain-router/git-manager config — **решение пользователя** (включить/откатить)
+
+</details>
 
 ### Финал
 - Полный регресс: tsc ×2 пакета, vitest 217+, компонент 66+, lint, `./run.sh` смоук + живой WS-ран

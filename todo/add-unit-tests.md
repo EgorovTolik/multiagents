@@ -1,91 +1,30 @@
-# Добавить unit-тесты для критической логики
+# Unit-тесты для критической логики — ВЫПОЛНЕНО
 
-**Статус:** запланировано  
-**Приоритет:** высокий  
-**Сложность:** средняя  
-**Зависимости:** желательно после рефакторинга runner.ts (todo/refactor-runner.md)
+**Статус:** ✅ выполнено (2026-12-17, волны 1–3 код-ревью)  
+**Исходная оценка:** «нет тестовой инфраструктуры, только ручной QA» — устарела.
 
-## Обоснование
+## Что есть сейчас
 
-В проекте нет тестовой инфраструктуры — только ручной QA через UI. Для системы с такой сложной логикой handoff, восстановления цепочки и глобального мьютекса это критично: регрессии обнаруживаются только в продакшене.
+- **Инфраструктура:** Vitest в `server/` (`npm run test:run -w server`; корневой агрегат `npm test` = server + компонент plan-manager). CI: `.github/workflows/ci.yml`.
+- **Покрытие:** ~391 тест в 30 файлах `server/tests/` — все сценарии из исходного плана закрыты:
+  - MutexManager → `mutex.test.ts`
+  - QueueManager → `queue.test.ts`
+  - RecoveryEngine → `recovery.test.ts`
+  - ProviderRegistry → `providers.test.ts`
+  - ContextStore → `context-store.test.ts`, `context-store-cache.test.ts`
+  - Плюс API-слой (agents/skills/plans/files/config/mistakes/training), WS-протокол
+    (ws-auth/ws-validation/ws-reconnect), runner-lifecycle, ssrf-guard, attachments и др.
+- **Компонент plan-manager:** отдельный набор (~78 тестов, `components/plan-manager/tests/`).
 
-## Детальное описание работ
+## Критерии готовности исходного плана
 
-### 1. Настроить тестовую инфраструктуру
-- Выбрать фреймворк: Vitest или Jest (рекомендация: Vitest — быстрый, нативная поддержка ESM)
-- Добавить зависимости в `package.json` (devDependencies)
-- Создать `vite.config.ts` или `jest.config.ts`
-- Настроить окружение для тестов (mock файловых операций)
+- [x] Тестовая инфраструктура настроена, тесты через `npm test`
+- [x] Тесты MutexManager / QueueManager / RecoveryEngine / ProviderRegistry / ContextStore
+- [x] Все тесты проходят (`npm test` зелёный: server 391 + компонент 78)
+- [x] CI/CD интеграция (`.github/workflows/ci.yml`: job'ы server / plan-manager / web)
 
-### 2. Тесты для MutexManager
-**Файл:** `tests/mutex.test.ts`
+## Осталось за кадром (долги)
 
-Сценарии:
-- Агент получает мьютекс, когда свободен
-- Агент блокируется, когда занят в другом контексте
-- FIFO-очередь: второй запроситель ждёт освобождения первого
-- Release передаёт мьютекс следующему в очереди
-- Race conditions: параллельные acquire от разных агентов
-
-### 3. Тесты для QueueManager
-**Файл:** `tests/queue.test.ts`
-
-Сценарии:
-- Сообщения добавляются в очередь, когда агент занят
-- `dispatchQueue()` выбирает первое сообщение из свободного контекста
-- После завершения хода запускается следующее сообщение
-- Очередь других контекстов не блокирует текущий
-
-### 4. Тесты для RecoveryEngine
-**Файл:** `tests/recovery.test.ts`
-
-Сценарии:
-- Обрыв цепочки → вызов chain-router (recoveryMode="router_agent")
-- Обрыв цепочки → вызов orchestrator (recoveryMode="orchestrator_check")
-- Обнаружение незавершённой задачи (нет result-файла) → возврат агенту
-- Chain-router не принял решение → fallback на оркестратор
-- Достигнут лимит recoveries → сообщение пользователю, остановка
-
-### 5. Тесты для ProviderRegistry
-**Файл:** `tests/providers.test.ts`
-
-Сценарии:
-- Регистрация провайдера с моделями из live API
-- Fallback на модели из config.json при недоступности сервера
-- Обнаружение недоступной модели агента → сброс или выбор единственной доступной
-- До-регистрация новой модели после изменения конфига
-
-### 6. Тесты для ContextStore
-**Файл:** `tests/context-store.test.ts`
-
-Сценарии:
-- Создание/удаление контекста
-- Сохранение и чтение сообщений (JSONL)
-- Применение навыков к контексту
-- Архивирование контекста в ZIP
-- Маскирование путей файлов в сообщениях
-
-### 7. Интеграционные тесты (опционально, после unit)
-**Файл:** `tests/integration/handoff.test.ts`
-
-Сценарии:
-- Полный цикл: user → orchestrator → code-worker → code-reviewer → orchestrator
-- Обрыв цепочки и восстановление
-- Параллельные цепочки в разных контекстах
-
-## Критерии готовности
-
-- [ ] Тестовая инфраструктура настроена, тесты запускаются через `npm test`
-- [ ] Написаны тесты для MutexManager (≥5 сценариев)
-- [ ] Написаны тесты для QueueManager (≥3 сценария)
-- [ ] Написаны тесты для RecoveryEngine (≥6 сценариев)
-- [ ] Написаны тесты для ProviderRegistry (≥4 сценария)
-- [ ] Все тесты проходят (`npm test` — зелёный)
-- [ ] CI/CD интеграция (запуск тестов при push/pull request)
-
-## Рекомендации по mocking
-
-- Файловые операции: mock `fs` через Vitest/Jest или использовать временные директории
-- Pi SDK сессии: mock `createAgentSession`, `session.prompt()`
-- WebSocket broadcast: mock callback `emit`
-- Сеть (fetch): mock через Vitest `vi.fn()` или nock
+- Web vitest для критичных хуков — официально отложен (см. `todo/deferred-observations.md`,
+  решение WP-G); UI-флоу покрывает браузерный субагент.
+- Интеграционные тесты полного цикла handoff — покрываются смоуком `./run.sh` + WS-пробой.
