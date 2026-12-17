@@ -33,8 +33,6 @@
  */
 
 import crypto from "node:crypto";
-// eslint-disable-next-line
-
 import type { Request, Response, NextFunction } from "express";
 import { isLoopbackBindHost } from "./bind-host";
 import { validationError } from "./error-types";

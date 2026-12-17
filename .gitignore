@@ -11,6 +11,7 @@ docs/
 todo-work/
 .pi/
 *.log
+*.log.*
 .DS_Store
 
 # Тестовые скрипты
@@ -25,3 +26,5 @@ agents/models-store.json
 # Конфиг сервера (URL провайдеров и ключи доступа) — локальный файл,
 # в git не коммитить. Шаблон: config.example.json
 /config.json
+qa-wave4-screens/
+tmp-test-image.png

@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+# Node-версия сверена с локальной (node -v → v26.x) и требованиями пакетов
+# (vite 6 / vitest 5 / typescript 5.7 — все поддерживают Node 20+).
+
+jobs:
+  server:
+    name: Server (tsc + vitest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            components/plan-manager/package-lock.json
+      # Root workspaces: server + web
+      - name: Install root dependencies
+        run: npm ci
+      # @multiagents/plan-manager — отдельный компонент (вне workspaces),
+      # линкуется в server/node_modules так же, как в run.sh
+      - name: Link plan-manager component
+        working-directory: components/plan-manager
+        run: |
+          npm ci
+          npm link
+      - name: Link plan-manager into server
+        working-directory: server
+        run: npm link @multiagents/plan-manager
+      - name: Typecheck
+        working-directory: server
+        run: npx tsc --noEmit
+      - name: Tests
+        working-directory: server
+        run: npm run test:run
+
+  plan-manager:
+    name: plan-manager component (vitest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: components/plan-manager
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: components/plan-manager/package-lock.json
+      - run: npm ci
+      - run: npm test
+
+  web:
+    name: Web (tsc + eslint + build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: package-lock.json
+      # Зависимости web ставятся из корня (npm workspaces), но job'ы изолированы —
+      # поэтому ставим полный набор в корне и работаем в web/.
+      - name: Install root dependencies
+        working-directory: .
+        run: npm ci
+      - name: Typecheck
+        run: npx tsc --noEmit
+      - name: Lint
+        run: npm run lint
+      - name: Build
+        run: npm run build

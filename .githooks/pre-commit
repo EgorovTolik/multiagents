@@ -1,0 +1,27 @@
+#!/bin/sh
+# pre-commit: скан секретов по staged-изменениям (gitleaks). W0.5 / WP-H.
+#
+# Механизм (переживает clone): каталог .githooks/ версионируется в git,
+# но git не знает о core.hooksPath до локальной настройки — включить один раз
+# после clone:  npm run setup-hooks   (или git config core.hooksPath .githooks).
+# См. раздел «Запуск» в README.md.
+#
+# Если gitleaks не установлен — хук предупреждает и пропускает (не блокирует
+# легитимные коммиты разработчиков без gitleaks); установка: brew install gitleaks.
+
+if command -v gitleaks >/dev/null 2>&1; then
+  if ! gitleaks protect --staged --redact "$@"; then
+    cat <<'EOF'
+
+⛔ pre-commit: gitleaks нашёл возможные секреты в staged-изменениях.
+   Посмотри вывод выше (--redact скрывает значения). Если это ложное срабатывание:
+   добавь путь/правило в .gitleaks.toml или используй:
+     git commit --no-verify   (осознанно, по желанию)
+
+EOF
+    exit 1
+  fi
+else
+  echo "⚠️  pre-commit: gitleaks не найден — скан секретов пропущен (brew install gitleaks)"
+fi
+exit 0

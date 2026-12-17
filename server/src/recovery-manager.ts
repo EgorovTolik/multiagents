@@ -45,7 +45,7 @@ export class RecoveryManager {
     const now = Date.now();
     const stallTimeoutMs = this.config.stallTimeoutMs;
     for (const [ctxId, agentId] of this.activeByCtx) {
-      let last = this.lastEventByCtx.get(ctxId);
+      const last = this.lastEventByCtx.get(ctxId);
       if (last === undefined) {
         // WP-5/H4: активности ещё не записывали (ран только что начат / запись
         // потеряна) — берём baseline от момента первого наблюдения, чтобы
