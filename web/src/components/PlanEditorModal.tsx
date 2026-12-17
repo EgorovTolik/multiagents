@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { Plan, PlanStep } from "../api";
+import { planProgressOf } from "../utils/plan";
 
 function StepItem({
   step,
@@ -95,19 +96,11 @@ export function PlanEditorModal({
 
   if (!isOpen || !plan) return null;
 
-  // Calculate progress
-  let done = 0;
-  let total = 0;
-  const countSteps = (steps: PlanStep[]) => {
-    for (const step of steps) {
-      total++;
-      if (step.status === "done") done++;
-      // Рекурсивно считаем подшаги — getter автоматически определит inline или embedded
-      if (step.steps && step.steps.length > 0) countSteps(step.steps);
-    }
-  };
-  countSteps(plan.steps);
-  const percent = total > 0 ? Math.round((done / total) * 100) : 0;
+  // Прогресс — общий util (дедуп с App.planProgress, WP-G/M3)
+  const progress = planProgressOf(plan);
+  const done = progress?.done ?? 0;
+  const total = progress?.total ?? 0;
+  const percent = progress?.percent ?? 0;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm">

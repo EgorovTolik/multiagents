@@ -274,6 +274,34 @@ export function postJSON<T>(url: string, body?: unknown): Promise<T> {
   });
 }
 
+/**
+ * Человекочитаемое сообщение об ошибке API из ErrorObject `{code,message,details?}`.
+ * Принимает исключение (ApiError с сохранённым телом) или Response (читает тело сам —
+ * ВЫЗЫВАТЬ ровно один раз на !ok). Фолбэк — сообщение исключения / HTTP-статус.
+ */
+export function describeError(e: unknown): string {
+  if (e instanceof ApiError && e.body) {
+    try {
+      const d = JSON.parse(e.body) as { message?: unknown };
+      if (typeof d.message === "string" && d.message.length > 0) return d.message;
+    } catch {
+      /* тело не-JSON — ниже фолбэк */
+    }
+  }
+  return e instanceof Error ? e.message : String(e);
+}
+
+/** Сообщение об ошибке из Response c телом ErrorObject (тело читается здесь один раз). */
+export async function errorFromResponse(res: Response): Promise<string> {
+  try {
+    const d = (await res.json()) as { message?: unknown };
+    if (typeof d?.message === "string" && d.message.length > 0) return d.message;
+  } catch {
+    /* тело не-JSON */
+  }
+  return `HTTP ${res.status}`;
+}
+
 export interface ClientApi {
   send: (msg: unknown) => void;
   status: ConnStatus;
@@ -336,11 +364,15 @@ export function useServer(
     function flushOutbox(ws: WebSocket) {
       const outbox = outboxRef.current;
       if (outbox.length === 0) return;
-      const pending = outbox.splice(0, outbox.length);
-      for (const msg of pending) {
-        if (ws.readyState !== WebSocket.OPEN) break;
-        ws.send(JSON.stringify(msg));
+      // WP-G/M6: отправляем ПОПОЛЁМНО и убираем из очереди только высланное.
+      // Раньше splice(0,len) забирал всё целиком, а break при readyState≠OPEN
+      // молча терял хвост — теперь остаток остаётся в outbox до следующего flush.
+      let sent = 0;
+      while (sent < outbox.length && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(outbox[sent]));
+        sent += 1;
       }
+      if (sent > 0) outbox.splice(0, sent);
     }
 
     function connect() {
@@ -349,7 +381,7 @@ export function useServer(
       const ws = new WebSocket(wsUrl());
       wsRef.current = ws;
       ws.onopen = () => {
-        setStatus("connected");
+        if (!closed) setStatus("connected");
         attempt = 0; // успешный коннект — сброс backoff
         flushOutbox(ws);
         try {
@@ -359,7 +391,7 @@ export function useServer(
         }
       };
       ws.onclose = () => {
-        setStatus("disconnected");
+        if (!closed) setStatus("disconnected");
         // Экспоненциальный backoff: 1s→2s→4s→…→30s.
         if (!closed) {
           const delay = nextReconnectDelayMs(attempt);
@@ -472,17 +504,4 @@ export async function deleteTrainingSession(sessionId: string): Promise<void> {
   if (!r.ok) throw new Error(`HTTP ${r.status}: ${await r.text()}`);
 }
 
-const AGENT_COLORS = [
-  "bg-indigo-500/20 text-indigo-300 border-indigo-500/40",
-  "bg-emerald-500/20 text-emerald-300 border-emerald-500/40",
-  "bg-amber-500/20 text-amber-300 border-amber-500/40",
-  "bg-rose-500/20 text-rose-300 border-rose-500/40",
-  "bg-sky-500/20 text-sky-300 border-sky-500/40",
-  "bg-fuchsia-500/20 text-fuchsia-300 border-fuchsia-500/40",
-];
-
-export function agentColor(agentId: string): string {
-  let h = 0;
-  for (const ch of agentId) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
-  return AGENT_COLORS[h % AGENT_COLORS.length];
-}
+// WP-G/L3: мёртвый дубль agentColor/AGENT_COLORS удалён — живой экземпляр в utils/format.ts.

@@ -29,7 +29,16 @@ interface Props {
 }
 
 export default function LearningPage({ api, onBack }: Props) {
-  const hash = window.location.hash; // #/training/:agentId or #/training/:agentId/:sessionId
+  // WP-G/H1: хэш — reactive (hashchange-листенер): смена #/training/:agent/:session
+  // из самого компонента (handleSelectSession/handleCreateSession/delete) теперь
+  // перерисовывает страницу и перезапускает loadSessions по новым deps.
+  const [hash, setHash] = useState(window.location.hash);
+  useEffect(() => {
+    const fn = () => setHash(window.location.hash);
+    window.addEventListener("hashchange", fn);
+    return () => window.removeEventListener("hashchange", fn);
+  }, []);
+  // #/training/:agentId or #/training/:agentId/:sessionId
   const parts = hash.replace("#/training/", "").split("/");
   const urlAgentIdPart = parts[0]; // agentId or empty
   const urlSessionId = parts.length > 1 ? parts[1] : null;
@@ -56,6 +65,13 @@ export default function LearningPage({ api, onBack }: Props) {
   /** Размер директорий сессий: { [sessionId]: number } */
   const [sessionSizes, setSessionSizes] = useState<Record<string, number>>({});
 
+  // Refs для WP-G/H1: WS-хендлер читает актуальные значения через ref —
+  // подписка стабильна, stale-закрытия run_state/activeSession невозможны.
+  const activeSessionRef = useRef<TrainingSession | null>(null);
+  activeSessionRef.current = activeSession;
+  const runningAgentIdRef = useRef<string | null>(null);
+  runningAgentIdRef.current = runningAgentId;
+
   // Refs
   // Таймер скрытия ошибки: Previous сбрасывал бы НОВУЮ ошибку — гасим предыдущий
   const errTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -65,108 +81,7 @@ export default function LearningPage({ api, onBack }: Props) {
     };
   }, []);
 
-  // WebSocket handler
-  const handleMsg = useCallback(
-    (msg: ServerMsg) => {
-      switch (msg.type) {
-        case "agents":
-          setAgents(msg.agents);
-          break;
-        case "skills":
-          setSkills(msg.skills);
-          break;
-        case "message":
-          if (activeSession && msg.ctxId === activeSession.id) {
-            handleStreamEvent(msg);
-            // Reset sentText when any new message arrives from agent
-            if (msg.message.role === "assistant") {
-              setSentText(null);
-            }
-          }
-          break;
-        case "message_start":
-          if (activeSession && msg.ctxId === activeSession.id) {
-            handleStreamEvent(msg);
-          }
-          break;
-        case "thinking_delta":
-          if (activeSession && msg.ctxId === activeSession.id) {
-            handleStreamEvent(msg);
-          }
-          break;
-        case "delta":
-          if (activeSession && msg.ctxId === activeSession.id) {
-            handleStreamEvent(msg);
-          }
-          break;
-        case "assistant_end":
-          if (activeSession && msg.ctxId === activeSession.id) {
-            handleStreamEvent(msg);
-            setSentText(null);
-          }
-          break;
-        case "run_start":
-          if (activeSession && msg.ctxId === activeSession.id) {
-            setRunningAgentId(msg.agentId);
-          }
-          break;
-        case "run_end":
-          if (activeSession && msg.ctxId === activeSession.id) {
-            setRunningAgentId(null);
-          }
-          break;
-        case "run_state": {
-          // Синхронизация статуса агентов при подключении нового клиента
-          if (!activeSession) break;
-          const isActive = (msg.actives ?? []).some((a: any) => a.ctxId === activeSession.id);
-          if (isActive && !runningAgentId) {
-            // Агент занят, но мы не получили run_start — устанавливаем статус
-            setRunningAgentId(activeSession.agentId);
-          } else if (!isActive && runningAgentId) {
-            // Агент свободен, но мы не получили run_end — сбрасываем статус
-            setRunningAgentId(null);
-          }
-          break;
-        }
-        case "handoff_pending":
-          if (activeSession && msg.ctxId === activeSession.id) {
-            setPendingHandoff(msg.handoff);
-          }
-          break;
-        case "handoff_cancelled":
-          if (activeSession && msg.ctxId === activeSession.id) {
-            setPendingHandoff(null);
-          }
-          break;
-        case "handoff":
-          if (activeSession && msg.ctxId === activeSession.id) {
-            setPendingHandoff(null);
-          }
-          break;
-        case "context_loaded":
-          if (activeSession && msg.context?.id === activeSession.id) {
-            replaceMessages(msg.messages);
-          }
-          break;
-        case "training_session_reopened":
-          // Сессия переоткрыта — обновляем список
-          loadSessions();
-          break;
-        case "error":
-          setError(msg.message);
-          if (errTimerRef.current) clearTimeout(errTimerRef.current);
-          errTimerRef.current = setTimeout(() => setError(null), 5000);
-          break;
-      }
-    },
-    [activeSession, handleStreamEvent, replaceMessages]
-  );
-
-  // WP-13: общий сокет App — отдельного WS-соединения у страницы больше нет.
-  // Подписка через api.subscribe; latest-ref снимает staleness без переподписок.
-  const handleMsgRef = useRef(handleMsg);
-  handleMsgRef.current = handleMsg;
-  useEffect(() => api.subscribe((msg) => handleMsgRef.current(msg)), [api]);
+  // WebSocket handler переехал НИЖЕ loadSessions (deps без stale-замыканий, WP-G/H1).
 
   // Determine agent ID and target session from URL
   const resolveUrl = useCallback(async () => {
@@ -227,7 +142,9 @@ export default function LearningPage({ api, onBack }: Props) {
       if (!agentId) return;
 
       setUrlAgentId(agentId);
-      setActiveSession(null); // Reset when loading a different agent
+      // Сброс активной сессии — только при смене агента (иначе hashchange внутри
+      // того же агента гасил бы открытый чат на время перечитывания списка).
+      setActiveSession((prev) => (prev && prev.agentId === agentId ? prev : null));
       const sessList = await listTrainingSessions(agentId);
       setSessions(sessList);
       // Запросить размеры директорий сессий (они — контексты, API то же)
@@ -254,20 +171,129 @@ export default function LearningPage({ api, onBack }: Props) {
     } catch (e) {
       setError(`Не удалось загрузить сессии: ${e instanceof Error ? e.message : String(e)}`);
     }
-  }, [urlAgentIdPart, urlSessionId, resolveUrl]);
+  }, [resolveUrl]);
 
   useEffect(() => {
     loadSessions();
   }, [loadSessions]);
 
+  // ─── WebSocket handler (depsRef-паттерн, WP-G/H1) ────────────────────────
+  // Активные сессия/агент читаются из refs; loadSessions/handleStreamEvent — в deps.
+  // Раньше runningAgentId и loadSessions были вне deps → через handleMsgRef
+  // залипал run_state («занят/свободен») и список сессий грузился по старому контексту.
+  const handleMsg = useCallback(
+    (msg: ServerMsg) => {
+      const activeSession = activeSessionRef.current;
+      const runningAgentId = runningAgentIdRef.current;
+      switch (msg.type) {
+        case "agents":
+          setAgents(msg.agents);
+          break;
+        case "skills":
+          setSkills(msg.skills);
+          break;
+        case "message":
+          if (activeSession && msg.ctxId === activeSession.id) {
+            handleStreamEvent(msg);
+            // Reset sentText when any new message arrives from agent
+            if (msg.message.role === "assistant") {
+              setSentText(null);
+            }
+          }
+          break;
+        case "message_start":
+          if (activeSession && msg.ctxId === activeSession.id) {
+            handleStreamEvent(msg);
+          }
+          break;
+        case "thinking_delta":
+          if (activeSession && msg.ctxId === activeSession.id) {
+            handleStreamEvent(msg);
+          }
+          break;
+        case "delta":
+          if (activeSession && msg.ctxId === activeSession.id) {
+            handleStreamEvent(msg);
+          }
+          break;
+        case "assistant_end":
+          if (activeSession && msg.ctxId === activeSession.id) {
+            handleStreamEvent(msg);
+            setSentText(null);
+          }
+          break;
+        case "run_start":
+          if (activeSession && msg.ctxId === activeSession.id) {
+            setRunningAgentId(msg.agentId);
+          }
+          break;
+        case "run_end":
+          if (activeSession && msg.ctxId === activeSession.id) {
+            setRunningAgentId(null);
+          }
+          break;
+        case "run_state": {
+          // Синхронизация статуса агентов при подключении нового клиента
+          if (!activeSession) break;
+          const isActive = (msg.actives ?? []).some((a) => a.ctxId === activeSession.id);
+          if (isActive && !runningAgentId) {
+            // Агент занят, но мы не получили run_start — устанавливаем статус
+            setRunningAgentId(activeSession.agentId);
+          } else if (!isActive && runningAgentId) {
+            // Агент свободен, но мы не получили run_end — сбрасываем статус
+            setRunningAgentId(null);
+          }
+          break;
+        }
+        case "handoff_pending":
+          if (activeSession && msg.ctxId === activeSession.id) {
+            setPendingHandoff(msg.handoff);
+          }
+          break;
+        case "handoff_cancelled":
+          if (activeSession && msg.ctxId === activeSession.id) {
+            setPendingHandoff(null);
+          }
+          break;
+        case "handoff":
+          if (activeSession && msg.ctxId === activeSession.id) {
+            setPendingHandoff(null);
+          }
+          break;
+        case "context_loaded":
+          if (activeSession && msg.context?.id === activeSession.id) {
+            replaceMessages(msg.messages);
+          }
+          break;
+        case "training_session_reopened":
+          // Сессия переоткрыта — обновляем список
+          loadSessions();
+          break;
+        case "error":
+          setError(msg.message);
+          if (errTimerRef.current) clearTimeout(errTimerRef.current);
+          errTimerRef.current = setTimeout(() => setError(null), 5000);
+          break;
+      }
+    },
+    [handleStreamEvent, replaceMessages, loadSessions]
+  );
+
+  // WP-13: общий сокет App — отдельного WS-соединения у страницы больше нет.
+  // Подписка через api.subscribe; latest-ref снимает staleness без переподписок.
+  const handleMsgRef = useRef(handleMsg);
+  handleMsgRef.current = handleMsg;
+  useEffect(() => api.subscribe((msg) => handleMsgRef.current(msg)), [api]);
+
   // Load messages for active session
+  const activeSessionId = activeSession?.id ?? null;
   useEffect(() => {
-    if (!activeSession) {
+    if (!activeSessionId) {
       replaceMessages([]);
       return;
     }
-    api.send({ type: "load_context", ctxId: activeSession.id });
-  }, [activeSession?.id, api, replaceMessages]);
+    api.send({ type: "load_context", ctxId: activeSessionId });
+  }, [activeSessionId, api, replaceMessages]);
 
   // Close menu on outside click
   useEffect(() => {
@@ -277,7 +303,7 @@ export default function LearningPage({ api, onBack }: Props) {
     return () => document.removeEventListener("click", handler);
   }, [menu]);
 
-  // Handle context_loaded — moved into main handleMsg callback above
+  // Handle context_loaded — обработан в handleMsg (depsRef-паттерн, WP-G/H1)
 
   const agentName = useCallback(
     (id: string) => agents.find((a) => a.id === id)?.name ?? id,
@@ -531,27 +557,29 @@ export default function LearningPage({ api, onBack }: Props) {
                   onClick={async () => {
                     setMenu(null);
                     const s = sessions.find((x) => x.id === menu.sessionId);
-                    if (s && confirm("Удалить сессию? История будет удалена.")) {
+                    if (!s || !confirm("Удалить сессию? История будет удалена.")) return;
+                    try {
                       await deleteTrainingSession(s.id);
-                      // Use same selection logic as handleDeleteSession
-                      setSessions((prev) => {
-                        const remaining = prev.filter((x) => x.id !== s.id);
-                        if (remaining.length === 0) {
-                          setActiveSession(null);
-                          window.location.hash = `#/training/${currentAgentId}`;
-                          return [];
-                        }
-                        const openSession = remaining.find((x) => x.status !== "completed");
-                        if (openSession) {
-                          setActiveSession(openSession);
-                          window.location.hash = `#/training/${openSession.id}`;
-                        } else {
-                          setActiveSession(remaining[0]);
-                          window.location.hash = `#/training/${remaining[0].id}`;
-                        }
-                        return remaining;
-                      });
+                    } catch (e) {
+                      console.error("Failed to delete session:", e);
+                      setError(`Не удалось удалить сессию: ${e instanceof Error ? e.message : String(e)}`);
+                      return;
                     }
+                    // WP-G/M7: логика выбора следующей сессии — ЧИСТАЯ, до setSessions.
+                    // Раньше внутри setSessions-апдейтера вызывались setActiveSession и
+                    // мутация window.location.hash (side-effects в updater'е).
+                    const remaining = sessions.filter((x) => x.id !== s.id);
+                    const next =
+                      remaining.length === 0
+                        ? null
+                        : remaining.find((x) => x.status !== "completed") ?? remaining[0];
+                    setSessions(remaining);
+                    setActiveSession(next);
+                    window.location.hash = next
+                      ? `#/training/${next.id}`
+                      : currentAgentId
+                        ? `#/training/${currentAgentId}`
+                        : "#/agents";
                   }}
                   className="block w-full px-3 py-2 text-left text-sm text-red-400 hover:bg-slate-700 last:rounded-b-lg"
                 >

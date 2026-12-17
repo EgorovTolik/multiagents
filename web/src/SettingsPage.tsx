@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getJSON, authHeader } from "./api";
+import { apiFetch, describeError, errorFromResponse, getJSON } from "./api";
 import { Field } from "./components/Field";
 import { ApiKeyInput } from "./components/ApiKeyInput";
 
@@ -63,7 +63,10 @@ export default function SettingsPage({
         })
         .catch((e) => console.warn("Sessions poll failed:", e));
     poll();
-    const t = setInterval(poll, 5000);
+    // WP-G/L9: на скрытой вкладке поллинг поставлен на паузу (visibilitychange).
+    const t = setInterval(() => {
+      if (!document.hidden) poll();
+    }, 5000);
     return () => {
       stopped = true;
       clearInterval(t);
@@ -83,12 +86,14 @@ export default function SettingsPage({
     setResetting(true);
     setResetMsg(null);
     try {
-      const res = await fetch("/api/sessions/reset", { method: "POST", headers: authHeader() });
-      const d = await res.json();
-      if (!res.ok) throw new Error(d.error ?? `HTTP ${res.status}`);
-      setResetMsg(`✓ Сброшено сессий: ${d.sessions}`);
-    } catch (e: any) {
-      setResetMsg("Ошибка: " + String(e?.message ?? e));
+      // WP-G/WP-B: apiFetch — X-Token подставится автоматически.
+      // Тело читается РОВНО один раз: errorFromResponse на !ok, json() на ok.
+      const res = await apiFetch("/api/sessions/reset", { method: "POST" });
+      if (!res.ok) throw new Error(await errorFromResponse(res));
+      const d = (await res.json().catch(() => null)) as { sessions?: number } | null;
+      setResetMsg(`✓ Сброшено сессий: ${d?.sessions ?? 0}`);
+    } catch (e) {
+      setResetMsg("Ошибка: " + describeError(e));
     } finally {
       setResetting(false);
     }
@@ -137,21 +142,31 @@ export default function SettingsPage({
   // Load models when provider changes
   useEffect(() => {
     if (!selectedProvider) return;
+    // WP-G/M1: cancelled-flag — при быстром переключении провайдеров ответ старого
+    // запроса не перетирает модели нового.
+    let cancelled = false;
     setModelsLoading(true);
     setModelsStale(false);
     getJSON<{ models: string[]; stale?: boolean; error?: string }>(
       `/api/providers/${encodeURIComponent(selectedProvider)}/models`
     )
       .then((data) => {
+        if (cancelled) return;
         setAvailableModels(data.models ?? []);
         setModelsStale(!!data.stale);
         if (data.error) console.warn("Models fetch warning:", data.error);
       })
       .catch((e) => {
+        if (cancelled) return;
         console.warn(`Failed to load models for provider ${selectedProvider}:`, e);
         setAvailableModels([]);
       })
-      .finally(() => setModelsLoading(false));
+      .finally(() => {
+        if (!cancelled) setModelsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [selectedProvider]);
 
   const anyDirty = (() => {
@@ -206,12 +221,12 @@ export default function SettingsPage({
         maxUploadSizeMb: cfg.maxUploadSizeMb,
         recoveryMode: cfg.recoveryMode ?? "router_agent",
       };
-      const res = await fetch("/api/config", {
+      const res = await apiFetch("/api/config", {
         method: "PUT",
-        headers: { "Content-Type": "application/json", ...authHeader() },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) throw new Error(await errorFromResponse(res));
       setOriginal(JSON.parse(JSON.stringify(payload)));
       setOrigProviders(JSON.stringify(providers));
       setSaved(true);

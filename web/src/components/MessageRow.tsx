@@ -5,6 +5,7 @@ import remarkGfm from "remark-gfm";
 import rehypeHighlight from "rehype-highlight";
 import type { Message } from "../api";
 import { fmtTime, agentColor } from "../utils/format";
+import { parseSystemMessage } from "../utils/systemMessageParser";
 import { MarkdownImg } from "./MarkdownImg";
 
 function MessageMenu({ onTruncate, onCopy }: { onTruncate: () => void; onCopy: () => void }) {
@@ -58,12 +59,21 @@ function MessageMenu({ onTruncate, onCopy }: { onTruncate: () => void; onCopy: (
   );
 }
 
+/**内容的-хэш (FNV-1a-подобный) для контентного ключа строки. */
+function hashText(s: string): string {
+  let h = 0;
+  for (const ch of s) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return h.toString(36);
+}
+
 /** Стабильный ключ строки списка сообщений для memo/реконсиляции React:
- *  msgId из стрима → явный id → позиция (фолбэк для исторических сообщений без id). */
-export function messageKey(m: Message, index: number): string {
+ *  msgId из стрима → явный id → контентный ключ (ts+роль+агент+текст).
+ *  WP-G/L1: фолбэк по позиции (idx-) прилипал к СМЕЩЁННОМУ сообщению после
+ *  truncate_history — open-menu оставался не на той строке. */
+export function messageKey(m: Message, _index: number): string {
   if (m.msgId != null) return `mid-${m.msgId}`;
   if (m.id) return `id-${m.id}`;
-  return `idx-${index}`;
+  return `ts-${m.ts}-${m.role}-${m.agentId ?? ""}-${m.text.length}-${hashText(m.text)}-${m.thinking?.length ?? 0}`;
 }
 
 // Ссылки в ответах открываются в новой вкладке, чтобы не уходить со страницы приложения.
@@ -132,35 +142,9 @@ function MessageRowInner({
   );
 
   if (m.role === "system") {
-    // Системные сообщения: отделяем тип от контента для визуальной чёткости
-    let typePart = "";
-    let contentPart = m.text;
-
-    // Разбираем передачи между агентами
-    const handoffMatch = m.text.match(/^Передача:\s+(.+?)\s+→\s+(.+?)\s+—\s+(.*)$/);
-    if (handoffMatch) {
-      typePart = `Передача: ${agentName(handoffMatch[1])} → ${agentName(handoffMatch[2])}`;
-      contentPart = handoffMatch[3];
-    }
-    // Разбираем вопросы от агентов — ищем последнюю закрывающую кавычку
-    const questionStartIdx = m.text.indexOf("задал вопрос пользователю:");
-    if (questionStartIdx !== -1) {
-      const agentMatch = m.text.match(/^❓\s+(.+?)\s+задал/);
-      if (agentMatch) {
-        typePart = `❓ ${agentName(agentMatch[1])} задал вопрос пользователю`;
-        // Извлекаем контент между первой « и последней »
-        const quoteStart = m.text.indexOf("«", questionStartIdx);
-        const quoteEnd = m.text.lastIndexOf("»");
-        if (quoteStart !== -1 && quoteEnd !== -1 && quoteEnd > quoteStart) {
-          contentPart = m.text.substring(quoteStart + 1, quoteEnd);
-        } else {
-          // Если кавычки не найдены — берём весь текст после двоеточия
-          contentPart = m.text
-            .substring(questionStartIdx + "задал вопрос пользователю:".length)
-            .trim();
-        }
-      }
-    }
+    // Системные сообщения: отделяем тип от контента для визуальной чёткости.
+    // Русские регулярки разбора вынесены в utils/systemMessageParser (WP-G/L2).
+    const { typePart, contentPart } = parseSystemMessage(m.text, agentName);
 
     return (
       <div className="my-3 flex justify-center">

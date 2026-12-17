@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { getJSON, authHeader } from "./api";
+import { useCallback, useEffect, useState } from "react";
+import { apiFetch, describeError, errorFromResponse, getJSON } from "./api";
 import PageHeader from "./components/PageHeader";
 import { Field } from "./components/Field";
 import { SectionFiles } from "./components/SectionFiles";
 import MarkdownEditor from "./components/MarkdownEditor";
+import { borderClass } from "./utils/style";
 
 interface SkillFileEntry {
   filename: string;
@@ -23,9 +24,7 @@ interface SkillDetail extends SkillListItem {
   files?: SkillFileEntry[];
 }
 
-function borderClass(dirty: boolean): string {
-  return dirty ? "border-red-500" : "border-emerald-600/40";
-}
+// WP-G/L3: локальный дубль borderClass удалён — используется utils/style.ts.
 
 function genId(): string {
   // skill- + 4 hex (crypto доступен в браузере)
@@ -40,20 +39,13 @@ export default function SkillsPage({ onBack }: { onBack: () => void }) {
   const [data, setData] = useState<SkillDetail | null>(null);
   const [original, setOriginal] = useState<SkillDetail | null>(null);
   const [isNew, setIsNew] = useState(false);
-  const [_saving, setSaving] = useState(false);
-  const [_saved, setSaved] = useState(false);
-  const [_error, setError] = useState<string | null>(null);
+  // WP-G/M2/L4: saving — реальный guard double-submit; error рендерится на странице;
+  // мёртвый _saved/_saving удалены.
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   // Контекстное меню списка навыков (kebab-меню)
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
-
-  // Таймер сброса индикатора «Сохранено» — отменяем при размонтировании и перед новым запуском
-  const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => {
-    return () => {
-      if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
-    };
-  }, []);
 
   useEffect(() => {
     if (!openMenuId) return;
@@ -85,17 +77,23 @@ export default function SkillsPage({ onBack }: { onBack: () => void }) {
   // Загрузка деталей выбранного навыка
   useEffect(() => {
     if (!selectedId) return;
-    setSaved(false);
+    // WP-G/M1: cancelled-flag — старый ответ не перетирает новый навык.
+    let cancelled = false;
     getJSON<SkillDetail>(`/api/skills/${encodeURIComponent(selectedId)}/detail`)
       .then((d) => {
+        if (cancelled) return;
         setData(d);
         setOriginal(JSON.parse(JSON.stringify(d)));
         setIsNew(false);
       })
       .catch((e) => {
+        if (cancelled) return;
         console.warn(`Failed to load skill ${selectedId} detail:`, e);
         setError(`Не удалось загрузить навык ${selectedId}`);
       });
+    return () => {
+      cancelled = true;
+    };
   }, [selectedId]);
 
   const isDirty = useCallback(
@@ -143,7 +141,6 @@ export default function SkillsPage({ onBack }: { onBack: () => void }) {
 
   const updateField = <K extends keyof SkillDetail>(key: K, value: SkillDetail[K]) => {
     setData((prev) => (prev ? { ...prev, [key]: value } : prev));
-    setSaved(false);
   };
 
   // Файлы навыка — helpers (аналогично AgentEditor rules/skills)
@@ -174,14 +171,13 @@ export default function SkillsPage({ onBack }: { onBack: () => void }) {
       setOriginal(JSON.parse(JSON.stringify(fresh)));
       setSelectedId(null);
       setIsNew(true);
-      setSaved(false);
       setError(null);
       setListOpen(false);
     });
   };
 
   const save = async () => {
-    if (!data) return;
+    if (!data || saving) return; // WP-G/M2: guard double-submit
     if (!data.name.trim()) {
       setError("Укажите название навыка");
       return;
@@ -189,15 +185,16 @@ export default function SkillsPage({ onBack }: { onBack: () => void }) {
     setSaving(true);
     setError(null);
     try {
+      // WP-G/WP-B: apiFetch вместо голого fetch + authHeader (X-Token подставится сам)
       const res = isNew
-        ? await fetch("/api/skills", {
+        ? await apiFetch("/api/skills", {
             method: "POST",
-            headers: { "Content-Type": "application/json", ...authHeader() },
+            headers: { "Content-Type": "application/json" },
             body: JSON.stringify(data),
           })
-        : await fetch(`/api/skills/${encodeURIComponent(data.id)}`, {
+        : await apiFetch(`/api/skills/${encodeURIComponent(data.id)}`, {
             method: "PUT",
-            headers: { "Content-Type": "application/json", ...authHeader() },
+            headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               name: data.name,
               description: data.description,
@@ -206,18 +203,15 @@ export default function SkillsPage({ onBack }: { onBack: () => void }) {
               files: data.files,
             }),
           });
-      const d = (await res.json()) as SkillDetail & { error?: string };
-      if (!res.ok) throw new Error(d.error ?? `HTTP ${res.status}`);
+      if (!res.ok) throw new Error(await errorFromResponse(res));
+      const d = (await res.json()) as SkillDetail;
       setOriginal(JSON.parse(JSON.stringify(d)));
       setData(d);
       setIsNew(false);
       setSelectedId(d.id);
       refreshList();
-      setSaved(true);
-      if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
-      savedTimerRef.current = setTimeout(() => setSaved(false), 2000);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Ошибка сохранения");
+      setError(describeError(e));
     } finally {
       setSaving(false);
     }
@@ -237,8 +231,10 @@ export default function SkillsPage({ onBack }: { onBack: () => void }) {
       return;
     }
     if (!confirm(`Удалить навык «${name}»?`)) return;
-    fetch(`/api/skills/${encodeURIComponent(id)}`, { method: "DELETE", headers: authHeader() })
-      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
+    apiFetch(`/api/skills/${encodeURIComponent(id)}`, { method: "DELETE" })
+      .then(async (r) => {
+        if (!r.ok) throw new Error(await errorFromResponse(r));
+      })
       .then(() => {
         // Сбрасываем редактор только если удалённый навык был открыт в нём
         if (selectedId === id || data?.id === id) {
@@ -249,13 +245,27 @@ export default function SkillsPage({ onBack }: { onBack: () => void }) {
         }
         refreshList();
       })
-      .catch((e) => setError(e instanceof Error ? e.message : "Ошибка удаления"));
+      .catch((e) => setError(describeError(e)));
   };
 
   return (
     <div className="flex h-dvh flex-col bg-slate-950 text-slate-100">
       {/* Верхняя панель */}
       <PageHeader title="Навыки" onBack={() => guardedAction(onBack)} />
+
+      {/* WP-G/M2: ошибки раньше глотались invisibly (_error не рендерился) */}
+      {error && (
+        <div className="flex items-center gap-2 border-b border-red-500/30 bg-red-500/10 px-4 py-2 text-xs text-red-300">
+          <span className="min-w-0 flex-1">{error}</span>
+          <button
+            onClick={() => setError(null)}
+            className="shrink-0 rounded px-1.5 text-red-400 hover:bg-red-500/20 hover:text-red-200"
+            aria-label="Скрыть ошибку"
+          >
+            ✕
+          </button>
+        </div>
+      )}
 
       <div className="flex flex-1 overflow-hidden">
         {/* Мобильный overlay для drawer */}
@@ -352,10 +362,10 @@ export default function SkillsPage({ onBack }: { onBack: () => void }) {
               <div className="flex justify-end">
                 <button
                   onClick={() => save()}
-                  disabled={!anyDirty}
+                  disabled={!anyDirty || saving}
                   className="rounded-lg border border-indigo-500 bg-indigo-600 px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
                 >
-                  Сохранить
+                  {saving ? "Сохранение…" : "Сохранить"}
                 </button>
               </div>
 

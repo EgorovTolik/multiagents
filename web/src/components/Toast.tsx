@@ -23,8 +23,10 @@ export function useToasts() {
 
   // Очищаем все таймеры при размонтировании компонента
   useEffect(() => {
+    // Копия map в cleanup — lint-правило: ref.current мог измениться к моменту cleanup
+    const timers = timersRef.current;
     return () => {
-      timersRef.current.forEach((timer) => clearTimeout(timer));
+      timers.forEach((timer) => clearTimeout(timer));
     };
   }, []);
 

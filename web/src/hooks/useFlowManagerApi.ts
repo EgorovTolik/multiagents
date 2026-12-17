@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getJSON, authHeader } from "../api";
+import { getJSON, postJSON } from "../api";
 import type { ClientApi, Message, ServerMsg } from "../api";
 import { useMessageStreamer } from "./useMessageStreamer";
 
@@ -12,6 +12,14 @@ interface RawMessage {
   ts?: number;
 }
 
+/** Ответ POST /api/mistakes/sessions (find-or-create). */
+interface MistakesSessionInfo {
+  id: string;
+  name: string;
+  analyzedCtxId: string;
+  found: boolean;
+}
+
 interface UseFlowManagerApiOptions {
   api: ClientApi;
   analyzedCtxId: string;
@@ -19,6 +27,8 @@ interface UseFlowManagerApiOptions {
 
 export function useFlowManagerApi({ api, analyzedCtxId }: UseFlowManagerApiOptions) {
   const [sessionId, setSessionId] = useState<string | null>(null);
+  /** Ошибка открытия/создания сессии (_WP-G: раньше глоталась в console.error). */
+  const [sessionError, setSessionError] = useState<string | null>(null);
   const [flowRunning, setFlowRunning] = useState(false);
   /** WP-13: общий стример вместо копии логики delta/thinking_delta/assistant_end. */
   const { messages: flowMessages, handleStreamEvent, replaceMessages } = useMessageStreamer();
@@ -64,67 +74,65 @@ export function useFlowManagerApi({ api, analyzedCtxId }: UseFlowManagerApiOptio
     });
   }, [subscribe, handleStreamEvent]);
 
-  const loadExistingSession = useCallback(async (): Promise<string | null> => {
-    try {
-      // GET endpoint: find existing or create new
-      const response = await fetch(`/api/work-on-mistakes/sessions/${analyzedCtxId}`, { headers: authHeader() });
-
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}: ${await response.text()}`);
+  /** Загрузить историю существующей сессии (found=true). */
+  const loadHistory = useCallback(
+    async (id: string): Promise<void> => {
+      try {
+        const msgsData = await getJSON<{ messages?: RawMessage[] }>(
+          `/api/contexts/${encodeURIComponent(id)}/messages`
+        );
+        // Все сообщения в mistakes сессии относятся к flow-manager диалогу,
+        // даже если agentId был сброшен на orchestrator во время тестирования
+        const mapped: Message[] = (msgsData.messages || []).map((m, i: number) => ({
+          role: m.role,
+          agentId: m.agentId,
+          text: m.text,
+          thinking: m.thinking,
+          ts: m.ts || Date.now(),
+          id: `msg-${i + 1}`,
+        }));
+        replaceMessages(mapped);
+      } catch (e) {
+        console.warn("Failed to load existing mistakes session messages:", e);
       }
+    },
+    [replaceMessages]
+  );
 
-      const data = await response.json();
-      setSessionId(data.id);
+  // Клиентский in-flight-кэш (WP-G/M5): два быстрых вызова до резолва sessionId
+  // делят ОДИН запрос вместо двух POST'ов, где второй затирал бы первую сессию.
+  // Серверная сторона race уже закрыта in-flight-кэшем (WP-D/M2).
+  const sessionPromiseRef = useRef<Promise<string | null> | null>(null);
 
-      // If existing session was found, load its messages
-      if (data.found) {
-        try {
-          const msgsData = await getJSON<{ messages?: RawMessage[] }>(
-            `/api/contexts/${encodeURIComponent(data.id)}/messages`
-          );
-          // Все сообщения в mistakes сессии относятся к flow-manager диалогу,
-          // даже если agentId был сброшен на orchestrator во время тестирования
-          const mapped: Message[] = (msgsData.messages || []).map((m, i: number) => ({
-            role: m.role,
-            agentId: m.agentId,
-            text: m.text,
-            thinking: m.thinking,
-            ts: m.ts || Date.now(),
-            id: `msg-${i + 1}`,
-          }));
-          replaceMessages(mapped);
-        } catch (e) {
-          console.warn("Failed to load existing mistakes session messages:", e);
-        }
+  /**
+   * Найти или создать mistakes-сессию анализируемого контекста.
+   * WP-G: единый POST /api/mistakes/sessions {analyzedCtxId} (find-or-create;
+   * deprecated GET work-on-mistakes-алиас больше не вызываем — сервер удалит его
+   * после переезда фронта). При found=true подгружается история сообщений.
+   */
+  const ensureSession = useCallback(async (): Promise<string | null> => {
+    if (sessionPromiseRef.current) return sessionPromiseRef.current;
+    const p = (async () => {
+      try {
+        const data = await postJSON<MistakesSessionInfo>("/api/mistakes/sessions", {
+          analyzedCtxId,
+        });
+        setSessionError(null);
+        setSessionId(data.id);
+        if (data.found) await loadHistory(data.id);
+        return data.id;
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        console.error("Failed to load/create mistakes session:", e);
+        setSessionError(`Не удалось открыть «Работу над ошибками»: ${msg}`);
+        return null;
+      } finally {
+        sessionPromiseRef.current = null;
       }
-
-      return data.id;
-    } catch (error: any) {
-      console.error("Failed to load/create mistakes session:", error.message || error);
-      return null;
-    }
-  }, [analyzedCtxId, replaceMessages]);
-
-  const createSession = useCallback(async (): Promise<string | null> => {
-    try {
-      const response = await fetch("/api/work-on-mistakes/sessions", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...authHeader() },
-        body: JSON.stringify({ analyzedCtxId }),
-      });
-
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}: ${await response.text()}`);
-      }
-
-      const data = await response.json();
-      setSessionId(data.id);
-      return data.id;
-    } catch (error: any) {
-      console.error("Failed to create mistakes session:", error.message || error);
-      return null;
-    }
-  }, [analyzedCtxId]);
+    })();
+    sessionPromiseRef.current = p;
+    return p;
+  }, [analyzedCtxId, loadHistory]);
 
   const getSessionId = useCallback((): string | null => sessionIdRef.current, []);
 
@@ -139,10 +147,12 @@ export function useFlowManagerApi({ api, analyzedCtxId }: UseFlowManagerApiOptio
   // Возвращаем значения (а не функции-обёртки), чтобы потребители реагировали на
   // изменения state'-reactивно; getSessionId остаётся функцией (стабильный ref-ридер).
   return {
-    createSession,
-    loadExistingSession,
+    /** Найти-or-создать сессию (ideмпотентно, in-flight-дедуп). */
+    ensureSession,
     getSessionId,
     send,
+    /** Текст ошибки создания/открытия сессии (null — ок). */
+    sessionError,
     /** Текущие сообщения сессии flow-manager. */
     messages: flowMessages,
     /** Идёт ли сейчас выполнение flow-manager. */

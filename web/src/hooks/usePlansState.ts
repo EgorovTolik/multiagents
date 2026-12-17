@@ -1,6 +1,6 @@
 import { useCallback, useState } from "react";
 import { getJSON } from "../api";
-import type { ContextMeta, Plan } from "../api";
+import type { ContextMeta, Plan, PlanStep } from "../api";
 
 export interface PlansStateApi {
   /** ctxId → активный план (null — «загружается/нет данных», ключ отсутствует — плана нет). */
@@ -13,6 +13,11 @@ export interface PlansStateApi {
   reload: (ctxId: string, opts?: { resetFirst?: boolean }) => void;
   /** Убрать план (plan_deleted). */
   clear: (ctxId: string) => void;
+  /**
+   * WP-G/M3: optimistic-патч дерева шагов плана (результат setStepStatusInTree).
+   * Используется для мгновенного отклика чекбоксов PlanEditorModal до ответа сервера.
+   */
+  patchSteps: (ctxId: string, steps: PlanStep[]) => void;
 }
 
 function stubPlan(planId: string): Plan {
@@ -70,5 +75,13 @@ export function usePlansState(): PlansStateApi {
     });
   }, []);
 
-  return { plans, initFromContexts, loadForContext, reload, clear };
+  const patchSteps = useCallback((ctxId: string, steps: PlanStep[]) => {
+    setPlans((ap) => {
+      const plan = ap[ctxId];
+      if (!plan) return ap;
+      return { ...ap, [ctxId]: { ...plan, steps } };
+    });
+  }, []);
+
+  return { plans, initFromContexts, loadForContext, reload, clear, patchSteps };
 }

@@ -28,7 +28,8 @@ export function ChatHeader({
   onOpenRecoveryModal?: () => void;
   planProgress?: PlanProgress | null;
   onOpenPlanEditor?: () => void;
-  onOpenSidebar: () => void;
+  /** Открытие мобильного сайдбара. Не задан → кнопка ☰ скрыта (WP-G/M9). */
+  onOpenSidebar?: () => void;
   onCancelHandoff: () => void;
   onAbort: () => void;
   onClose?: () => void;
@@ -37,23 +38,27 @@ export function ChatHeader({
 }) {
   return (
     <header className="flex items-center gap-2 border-b border-slate-800 px-3 py-2.5 sm:gap-3 sm:px-5 sm:py-3">
-      <button
-        onClick={onOpenSidebar}
-        className="-ml-1 rounded-lg p-2 text-slate-400 hover:bg-slate-800 hover:text-white md:hidden"
-        aria-label="Меню"
-      >
-        <svg
-          width="20"
-          height="20"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
+      {/* WP-G/M9: раньше ☰ был на всех чатах с noop-колбэком (мёртвая кнопка).
+          Теперь рендерится только там, где реально есть сайдбар (App → setSidebarOpen). */}
+      {onOpenSidebar && (
+        <button
+          onClick={onOpenSidebar}
+          className="-ml-1 rounded-lg p-2 text-slate-400 hover:bg-slate-800 hover:text-white md:hidden"
+          aria-label="Меню"
         >
-          <path d="M3 6h18M3 12h18M3 18h18" />
-        </svg>
-      </button>
+          <svg
+            width="20"
+            height="20"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+          >
+            <path d="M3 6h18M3 12h18M3 18h18" />
+          </svg>
+        </button>
+      )}
       <h2 className="min-w-0 truncate font-semibold text-white">{ctx.name}</h2>
       {showAgentInfo && (
         <span className={`rounded border px-2 py-0.5 text-xs ${agentColor(ctx.activeAgentId)}`}>

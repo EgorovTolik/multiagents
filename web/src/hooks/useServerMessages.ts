@@ -61,16 +61,26 @@ type HandlerTable = {
 };
 
 /**
- * WP-13: WS-обработка вынесена из App.tsx. Диспетчер стабилен (deps читаются
- * через ref), таблица строится на каждый вызов из свежих deps — без stale-closure.
+ * WP-G/M8: view-аксессор deps — чтение любого свойства возвращает АКТУАЛЬНОЕ значение
+ * из ref. Позволяет построить таблицу обработчиков ОДИН раз на инстанс хука (без ~30
+ * пересозданных closures на каждое входящее delta-сообщение стрима) и при этом не
+ * трогать тела обработчиков (`d.setX(...)` читается в момент вызова — без stale-closure).
  */
-export function useServerMessages(deps: ServerMessagesDeps): Handler {
-  const depsRef = useRef(deps);
-  depsRef.current = deps;
+function liveDepsView(ref: { current: ServerMessagesDeps }): ServerMessagesDeps {
+  const view = {} as ServerMessagesDeps;
+  for (const key of Object.keys(ref.current) as (keyof ServerMessagesDeps)[]) {
+    Object.defineProperty(view, key, {
+      get: () => ref.current[key],
+      enumerable: true,
+      configurable: true,
+    });
+  }
+  return view;
+}
 
-  return useCallback((msg: ServerMsg) => {
-    const d = depsRef.current;
-    const isActiveCtx = (ctxId?: string) => ctxId != null && d.getActiveCtxId() === ctxId;
+/** Построение таблицы один раз; все обращения к deps идут через live-view `d`. */
+function buildHandlerTable(d: ServerMessagesDeps): HandlerTable {
+  const isActiveCtx = (ctxId?: string) => ctxId != null && d.getActiveCtxId() === ctxId;
 
     const table: HandlerTable = {
       agents: (m) => d.setAgents(m.agents),
@@ -270,9 +280,23 @@ export function useServerMessages(deps: ServerMessagesDeps): Handler {
       error: (m) => {
         d.pushError(m.message);
       },
-    };
+  };
 
-    const handler = table[msg.type] as Handler | undefined;
+  return table;
+}
+
+/**
+ * WP-13: WS-обработка вынесена из App.tsx. Диспетчер стабилен; таблица строится
+ * ОДИН раз (ref) поверх live-view deps — актуальность без stale-closure (WP-G/M8).
+ */
+export function useServerMessages(deps: ServerMessagesDeps): Handler {
+  const depsRef = useRef(deps);
+  depsRef.current = deps;
+  const tableRef = useRef<HandlerTable | null>(null);
+  if (!tableRef.current) tableRef.current = buildHandlerTable(liveDepsView(depsRef));
+
+  return useCallback((msg: ServerMsg) => {
+    const handler = tableRef.current?.[msg.type] as Handler | undefined;
     handler?.(msg);
   }, []);
 }

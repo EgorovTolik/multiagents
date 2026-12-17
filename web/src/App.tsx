@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import "highlight.js/styles/atom-one-dark.css";
-import type { AgentInfo, ClientApi, ContextMeta, Handoff, SkillInfo } from "./api";
-import { useServer, fetchContextSizes } from "./api";
+import type { AgentInfo, ClientApi, ContextMeta, Handoff, PlanStep, SkillInfo } from "./api";
+import { apiFetch, describeError, errorFromResponse, useServer, fetchContextSizes } from "./api";
 import AgentEditor from "./AgentEditor";
 import SettingsPage from "./SettingsPage";
 import SkillsPage from "./SkillsPage";
@@ -11,7 +11,6 @@ import { Sidebar } from "./components/Sidebar";
 import { ChatComponent } from "./components/ChatComponent";
 import { RecoveryHistoryModal } from "./components/RecoveryHistoryModal";
 import { PlanEditorModal } from "./components/PlanEditorModal";
-import type { Plan } from "./api";
 import { Lightbox } from "./components/Lightbox";
 import { ToastContainer, useToasts } from "./components/Toast";
 // WP-13: WS-обработка и состояние вынесены из App — здесь только оркестрация.
@@ -23,6 +22,7 @@ import { useArchiveState } from "./hooks/useArchiveState";
 import { useContextRenaming } from "./hooks/useContextRenaming";
 import { useErrorOverlay } from "./hooks/useErrorOverlay";
 import { downloadUrl } from "./utils/download";
+import { planProgressOf, setStepStatusInTree, stepStatusAt } from "./utils/plan";
 
 // ─── Hash routing ────────────────────────────────────────────────────────────────
 function useHashRoute(): string {
@@ -135,8 +135,12 @@ export default function App() {
         if (!cancelled) setContextSizes(s);
       });
     refresh();
-    // файлы в контекстах растут во время работы агентов — обновляем раз в 10 сек
-    const t = setInterval(refresh, 10000);
+    // файлы в контекстах растут во время работы агентов — обновляем раз в 10 сек.
+    // WP-G/L9: на скрытой вкладке поллинг поставлен на паузу (visibilitychange —
+    // следующий тик просто пропустит fetch).
+    const t = setInterval(() => {
+      if (!document.hidden) refresh();
+    }, 10000);
     return () => {
       cancelled = true;
       clearInterval(t);
@@ -175,21 +179,8 @@ export default function App() {
     renaming.cancel();
   };
 
-  // Calculate plan progress (done/total steps)
-  function planProgress(plan: Plan | null) {
-    if (!plan || !plan.steps) return null;
-    let done = 0;
-    let total = 0;
-    const countSteps = (steps: any[]) => {
-      for (const step of steps) {
-        total++;
-        if (step.status === "done") done++;
-        if (step.steps && step.steps.length > 0) countSteps(step.steps);
-      }
-    };
-    countSteps(plan.steps);
-    return { done, total, percent: total > 0 ? Math.round((done / total) * 100) : 0 };
-  }
+  // Прогресс плана — общий util (дедуп с PlanEditorModal, WP-G/M3)
+  const planProgress = planProgressOf(plans.plans[activeCtx?.id ?? ""] ?? null);
 
   // ─── Навыки ─────────────────────────────────────────────────────────────
   const applySkills = (ids: string[]) => {
@@ -213,6 +204,38 @@ export default function App() {
     const st = archive.statuses[ctxId];
     if (st?.state === "ready" && st.url) downloadUrl(st.url);
   };
+
+  // ─── Plan editor: апдейт статуса шага (WP-G/M3) ──────────────────────────
+  // REST POST .../steps/:stepId/status → сервер шлёт plan_updated → plans.reload.
+  // Optimistic UI: чекбокс отвечает мгновенно; при ошибке — откат снапшота + тост.
+  const handlePlanStepStatus = useCallback(
+    async (stepId: string, status: PlanStep["status"]) => {
+      if (!activeCtx) return;
+      const ctxId = activeCtx.id;
+      const plan = plans.plans[ctxId];
+      const prevStatus = plan ? stepStatusAt(plan.steps, stepId) : undefined;
+      if (!plan || !prevStatus) return;
+      if (prevStatus === status) return;
+      plans.patchSteps(ctxId, setStepStatusInTree(plan.steps ?? [], stepId, status));
+      try {
+        const res = await apiFetch(
+          `/api/contexts/${encodeURIComponent(ctxId)}/plans/${encodeURIComponent(plan.id)}` +
+            `/steps/${encodeURIComponent(stepId)}/status`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ status }),
+          }
+        );
+        if (!res.ok) throw new Error(await errorFromResponse(res));
+      } catch (e) {
+        // Откат optimistic-обновления
+        plans.patchSteps(ctxId, setStepStatusInTree(plan.steps ?? [], stepId, prevStatus));
+        notify(`Не удалось обновить статус шага: ${describeError(e)}`, { sticky: true });
+      }
+    },
+    [activeCtx, plans, notify]
+  );
 
   // ─── Agent Editor / Settings routes (after all hooks — Rules of Hooks) ─────────
   if (route === "#/agents") {
@@ -301,7 +324,7 @@ export default function App() {
             pending={pending}
             waitingAgentId={waitingAgents[activeCtx.id] ?? null}
             recoveryCount={recovery.counts[activeCtx.id] ?? 0}
-            planProgress={planProgress(plans.plans[activeCtx.id])}
+            planProgress={planProgress}
             onOpenPlanEditor={() => setPlanEditorOpen(true)}
             skills={skills}
             appliedSkills={appliedSkills}
@@ -318,7 +341,7 @@ export default function App() {
             onApplySkills={applySkills}
             onCancelHandoff={() => api.send({ type: "cancel_handoff", ctxId: activeCtx.id })}
             onAbort={() => api.send({ type: "abort", ctxId: activeCtx.id })}
-            _recoveryHistory={recovery.histories[activeCtx.id] ?? []}
+            onOpenSidebar={() => setSidebarOpen(true)}
             onOpenRecoveryModal={() => setRecoveryModalOpen(true)}
           />
         ) : (
@@ -358,10 +381,7 @@ export default function App() {
           isOpen={planEditorOpen}
           onClose={() => setPlanEditorOpen(false)}
           plan={plans.plans[activeCtx.id]}
-          onStatusChange={() => {
-            // TODO: Implement API call to update step status
-            // (WP-16: отладочный console.log удалён — статус пока никуда не уходит)
-          }}
+          onStatusChange={handlePlanStepStatus}
         />
       )}
 

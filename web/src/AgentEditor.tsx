@@ -3,6 +3,7 @@ import { fetchJSON, getJSON, postJSON } from "./api";
 import { Field } from "./components/Field";
 import { SectionFiles } from "./components/SectionFiles";
 import MarkdownEditor from "./components/MarkdownEditor";
+import { borderClass } from "./utils/style";
 
 interface AgentFileEntry {
   filename: string;
@@ -67,9 +68,7 @@ interface PiToolGroupInfo {
   tools: PiToolInfo[];
 }
 
-function borderClass(dirty: boolean): string {
-  return dirty ? "border-red-500" : "border-emerald-600/40";
-}
+// WP-G/L3: локальный дубль borderClass удалён — используется utils/style.ts.
 
 export default function AgentEditor({ onBack }: { onBack: () => void }) {
   const [agents, setAgents] = useState<AgentListItem[]>([]);
@@ -149,16 +148,24 @@ export default function AgentEditor({ onBack }: { onBack: () => void }) {
   // Загрузка деталей выбранного агента
   useEffect(() => {
     if (!selectedId) return;
+    // WP-G/M1: cancelled-flag — при быстром переключении ответ СТАРОГО запроса
+    // не перетирает данные нового агента (паттерн AgentEditor-модели, :107).
+    let cancelled = false;
     setSaved(false);
     getJSON<AgentDetail>(`/api/agents/${encodeURIComponent(selectedId)}/detail`)
       .then((d) => {
+        if (cancelled) return;
         setData(d);
         setOriginal(JSON.parse(JSON.stringify(d)));
       })
       .catch((e) => {
+        if (cancelled) return;
         console.warn(`Failed to load agent ${selectedId} detail:`, e);
         setError(`Не удалось загрузить агента ${selectedId}`);
       });
+    return () => {
+      cancelled = true;
+    };
   }, [selectedId]);
 
   const isDirty = useCallback(

@@ -26,14 +26,14 @@ export default function MistakesPage({ analyzedCtxId, api, agents }: MistakesPag
   const [analyzedCtx, setAnalyzedCtx] = useState<{ id: string; name: string } | null>(null);
   const [analyzedMessages, setAnalyzedMessages] = useState<Message[]>([]);
 
-  // Hook для flow-manager коммуникации (отдельный WebSocket + state)
+  // Hook для flow-manager коммуникации (общий WS App + state)
   const flowManagerApi = useFlowManagerApi({ api, analyzedCtxId });
   // Деструктурируем стабильные колбэки и значения — чтобы зависимости эффектов были точечными
   const {
     getSessionId,
-    createSession,
+    ensureSession,
     send: sendFlowMessage,
-    loadExistingSession,
+    sessionError,
     messages: flowMessages,
     running: flowRunning,
   } = flowManagerApi;
@@ -43,12 +43,19 @@ export default function MistakesPage({ analyzedCtxId, api, agents }: MistakesPag
   const [flowSentText, setFlowSentText] = useState<string | null>(null);
   const [flowAttachedFiles, setFlowAttachedFiles] = useState<AttachedFile[]>([]);
 
-  // Сбрасываем sentText когда агент завершил ответ (на основе WebSocket событий)
+  // WP-G/M4: сброс sentText по факту ответа агента (assistant_end) или приёму
+  // сообщения сервером (message_received), а не по !flowRunning — старая схема
+  // открывала окно double-send между handleFlowSend и run_start.
   useEffect(() => {
-    if (!flowRunning && flowSentText !== null) {
-      setFlowSentText(null);
-    }
-  }, [flowRunning, flowSentText]);
+    return api.subscribe((msg) => {
+      if (!("ctxId" in msg)) return;
+      const sid = getSessionId();
+      if (!sid || msg.ctxId !== sid) return;
+      if (msg.type === "assistant_end" || msg.type === "message_received") {
+        setFlowSentText(null);
+      }
+    });
+  }, [api, getSessionId]);
 
   // Загрузить информацию об анализируемом контексте и восстановить/создать mistakes сессию
   useEffect(() => {
@@ -75,11 +82,10 @@ export default function MistakesPage({ analyzedCtxId, api, agents }: MistakesPag
       .catch((e) => console.warn("Failed to load analyzed context messages:", e));
 
     // Восстановить существующую mistakes сессию или создать новую
+    // (POST /api/mistakes/sessions find-or-create; in-flight-дедуп внутри хука).
     // Вызывается один раз при монтировании и изменении analyzedCtxId
-    loadExistingSession().catch((e) =>
-      console.warn("Failed to load/create mistakes session:", e)
-    );
-  }, [analyzedCtxId, loadExistingSession]);
+    void ensureSession();
+  }, [analyzedCtxId, ensureSession]);
 
   const agentName = useCallback(
     (id: string) => agents.find((a) => a.id === id)?.name ?? id,
@@ -94,16 +100,21 @@ export default function MistakesPage({ analyzedCtxId, api, agents }: MistakesPag
       setFlowInput("");
 
       let sessionId = getSessionId();
-      // Если сессия ещё не создана — создаём её сейчас и используем возвращённый ID
+      // Если сессия ещё не создана — find-or-create и используем возвращённый ID.
+      // Ошибку создания показывает баннер (sessionError) — sentText сбрасываем,
+      // чтобы кнопка не залипла в disabled навсегда.
       if (!sessionId) {
-        sessionId = await createSession();
+        sessionId = await ensureSession();
+        if (!sessionId) {
+          setFlowSentText(null);
+          return;
+        }
       }
-      if (!sessionId) return;
 
       // Отправить сообщение через WebSocket
       sendFlowMessage({ type: "message", ctxId: sessionId, text });
     },
-    [getSessionId, createSession, sendFlowMessage]
+    [getSessionId, ensureSession, sendFlowMessage]
   );
 
   return (
@@ -135,6 +146,12 @@ export default function MistakesPage({ analyzedCtxId, api, agents }: MistakesPag
 
         {/* Правая панель: чат с flow-manager */}
         <div className="flex min-h-0 h-full w-1/2 flex-col bg-slate-950">
+          {/* WP-G/M5: ошибка открытия/создания сессии видна пользователю */}
+          {sessionError && (
+            <div className="border-b border-red-500/30 bg-red-500/10 px-4 py-2 text-xs text-red-300">
+              {sessionError}
+            </div>
+          )}
           <FlowManagerChat
             ctxId={getSessionId() || analyzedCtxId}
             api={api}
