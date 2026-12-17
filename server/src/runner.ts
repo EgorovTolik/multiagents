@@ -16,7 +16,7 @@ import {
   type AgentSessionEvent,
 } from "@earendil-works/pi-coding-agent";
 
-import { AgentRegistry, type AgentDef } from "./registry";
+import { AgentRegistry, DEFAULT_AGENT_DISABLED_TOOLS, type AgentDef } from "./registry";
 import type { ProjectConfig } from "./api-types";
 import { agentRunError } from "./error-types";
 import { RecoveryEngine, ORCHESTRATOR_ID } from "./recovery.js";
@@ -638,14 +638,23 @@ export class AgentRunner {
     return this.store.dir(ctxId);
   }
 
+  /**
+   * WP-F/M8: серверный дефолт-denylist для ВСЕХ агентов (см. док
+   * DEFAULT_AGENT_DISABLED_TOOLS в registry.ts). Возвращает объединение:
+   * - статический константный список (гарантия, что orchestration-инструменты
+   *   закрыты, даже если listPiTools недоступен или группа переименована в SDK);
+   * - динамически найденная группа pi-SDK "subagents" (покрытие новых имён).
+   * Индивидуальные дельты агентов мержатся в session-manager.createSession().
+   */
   async defaultDisabledToolNames(): Promise<string[]> {
+    let dynamic: string[] = [];
     try {
       const groups = await this.listPiTools();
-      return (groups.find((g) => g.id === "subagents")?.tools ?? []).map((t) => t.name);
+      dynamic = (groups.find((g) => g.id === "subagents")?.tools ?? []).map((t) => t.name);
     } catch (e) {
-      logger.warn("defaultDisabledToolNames: не удалось получить список инструментов", e);
-      return [];
+      logger.warn("defaultDisabledToolNames: не удалось получить список инструментов — используем статический дефолт", e);
     }
+    return [...new Set([...DEFAULT_AGENT_DISABLED_TOOLS, ...dynamic])];
   }
 
   // Фрагментация thinking-блоков: message_start assistant откладывается до первой

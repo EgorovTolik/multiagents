@@ -7,17 +7,15 @@ import { notFoundError, validationError } from "../error-types";
 import { apiErrorMiddleware, sendError } from "../api-error";
 import type { StepStatus, PlanStatus } from "../plan-service";
 import type { ServerToClientMessage } from "../ws-types";
+// WP-F: единый источник истины по формату planId (UUID) — тот же хелпер
+// используют LLM-тулы планирования (server/src/tools/plan-utils.ts).
+import { isValidPlanId } from "../tools/plan-utils";
 
 /**
  * Формат ID плана: UUID (randomUUID() в planmanager.createPlan).
  * WP-A: Express декодирует %2F в :planId — без валидации format-чека
  * `..%2f..%2fotherctx%2fplans%2fx` читал план чужого контекста (IDOR).
  */
-const PLAN_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-
-function isValidPlanId(value: unknown): value is string {
-  return typeof value === "string" && PLAN_ID_PATTERN.test(value);
-}
 
 /** Allowed-статусы шага (совпадают с PlanStep и тулом update_plan_step). */
 const STEP_STATUSES: readonly string[] = ["pending", "in_progress", "done", "blocked"];

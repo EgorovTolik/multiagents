@@ -3,18 +3,12 @@ import { defineTool } from "@earendil-works/pi-coding-agent";
 import { SkillRegistry } from "./skill-registry";
 import { ContextStore, type ContextMeta, type Message } from "./context-store";
 import { AgentRegistry } from "./registry";
+// WP-F/M6: единые ok/err-хелперы инструментов планирования (toolError ставит isError).
+import { toolError, toolOk } from "./tools/plan-utils";
 
 import type { ServerToClientMessage } from "./ws-types";
 
 export type Emit = (msg: ServerToClientMessage) => void;
-
-function okText(text: string) {
-  return { content: [{ type: "text" as const, text }], details: {} };
-}
-
-function errText(text: string) {
-  return { content: [{ type: "text" as const, text: `Ошибка: ${text}` }], details: { isError: true } };
-}
 
 /**
  * SkillInjector — модуль для инъекции навыков агентам и предоставления
@@ -80,11 +74,11 @@ export class SkillInjector {
       parameters: Type.Object({}),
       execute: async () => {
         const skills = this.skillRegistry.list();
-        if (skills.length === 0) return okText("В системе пока нет навыков.");
+        if (skills.length === 0) return toolOk("В системе пока нет навыков.");
         const lines = skills.map(
           (s) => `- ${s.id}: «${s.name}» — ${s.description || "без описания"} [автоприменение: ${s.autoApply ? "разрешено" : "запрещено"}]`,
         );
-        return okText("Навыки системы:\n" + lines.join("\n"));
+        return toolOk("Навыки системы:\n" + lines.join("\n"));
       },
     });
   }
@@ -102,14 +96,14 @@ export class SkillInjector {
       }),
       execute: async (_id, params: { skillId: string }) => {
         const sk = this.skillRegistry.get(params.skillId);
-        if (!sk) return errText(`Навык не найден: ${params.skillId}. Посмотри доступные через list_skills.`);
+        if (!sk) return toolError(`Навык не найден: ${params.skillId}. Посмотри доступные через list_skills.`);
         if (!sk.autoApply) {
-          return errText(
+          return toolError(
             `Навык «${sk.name}» не разрешает самоприменение агентом (автоприменение выключено). Попроси пользователя подключить его к чату вручную.`,
           );
         }
         const ctx = this.store.get(ctxId);
-        if (!ctx) return errText("Контекст задачи недоступен.");
+        if (!ctx) return toolError("Контекст задачи недоступен.");
         // Подключаем навык к контексту, если он ещё не подключён
         if (!(ctx.skills ?? []).includes(sk.id)) {
           ctx.skills = [...(ctx.skills ?? []), sk.id];
@@ -129,7 +123,7 @@ export class SkillInjector {
         };
         this.store.appendMessage(ctxId, sysMsg);
         this.emit({ type: "message", ctxId, message: sysMsg });
-        return okText(`Навык «${sk.name}» применён к контексту и к твоей работе в этой сессии. Правила навыка:\n\n${sk.body.trim()}`);
+        return toolOk(`Навык «${sk.name}» применён к контексту и к твоей работе в этой сессии. Правила навыка:\n\n${sk.body.trim()}`);
       },
     });
   }

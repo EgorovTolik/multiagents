@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { AgentRegistry } from "../src/registry";
+import { DEFAULT_AGENT_DISABLED_TOOLS, resolveAgentExcludeTools } from "../src/registry";
 import { ContextStore } from "../src/context-store";
 import { AgentSessionManager } from "../src/session-manager";
 import { RecoveryEngine } from "../src/recovery";
@@ -77,7 +78,7 @@ describe("WP-6: create_agent / agent-tools", () => {
   describe("H3 — правила и навыки в отдельных файлах", () => {
     test("create_agent с 2+ rules → каждый в своём файле с правильным именем", async () => {
       const registry = new AgentRegistry(agentsDir);
-      const tool = makeCreateAgentTool(registry, agentsDir, emit, async () => ["bash"]);
+      const tool = makeCreateAgentTool(registry, agentsDir, emit);
 
       const res = await (tool as any).execute("t1", {
         name: "tester-agent",
@@ -105,9 +106,10 @@ describe("WP-6: create_agent / agent-tools", () => {
       expect(skillBody).toContain("description: Описание навыка");
       expect(skillBody).toContain("Содержимое навыка");
 
-      // denylist записан в config.json после create
+      // WP-F/M8: denylist нового агента в config.json НЕ пишется — серверный
+      // дефолт (DEFAULT_AGENT_DISABLED_TOOLS) применяется автоматически при создании сессии.
       const cfg = JSON.parse(fs.readFileSync(path.join(agentsDir, "tester-agent", "config.json"), "utf8"));
-      expect(cfg.disabledTools).toEqual(["bash"]);
+      expect(cfg.disabledTools).toBeUndefined();
 
       // registry перечитан — все правила на месте (раньше все слипались в одно)
       const def = registry.get("tester-agent")!;
@@ -119,7 +121,7 @@ describe("WP-6: create_agent / agent-tools", () => {
 
     test("коллизия имён правил → суффикс, а не перезапись", async () => {
       const registry = new AgentRegistry(agentsDir);
-      const tool = makeCreateAgentTool(registry, agentsDir, emit, async () => []);
+      const tool = makeCreateAgentTool(registry, agentsDir, emit);
       await (tool as any).execute("t2", {
         name: "dup-agent",
         description: "d",
@@ -136,7 +138,7 @@ describe("WP-6: create_agent / agent-tools", () => {
 
     test("pathological имя правила не выбирается из каталога rules/", async () => {
       const registry = new AgentRegistry(agentsDir);
-      const tool = makeCreateAgentTool(registry, agentsDir, emit, async () => []);
+      const tool = makeCreateAgentTool(registry, agentsDir, emit);
       await (tool as any).execute("t3", {
         name: "trav-agent",
         description: "d",
@@ -296,7 +298,7 @@ describe("WP-6: create_agent / agent-tools", () => {
         meta.id, "reg-agent", { disabledTools: [] } as any,
         store, new AgentRegistry(agentsDir), emit,
         path.join(root, "shared"), agentsDir,
-        10, async () => [], fakeSkillInjector, () => "key",
+        10, fakeSkillInjector, () => "key",
       );
       const names = tools.map((t: any) => t.name);
       expect(names).not.toContain("handoff_file");
@@ -552,5 +554,110 @@ describe("WP-6: create_agent / agent-tools", () => {
       expect(incomplete!.context).toContain("task-005.md");
       expect(incomplete!.taskTitle).toBe("Пятая задача");
     });
+  });
+});
+// ——— WP-F/M8: серверный дефолт-denylist + дельты конфигов агентов ———
+
+describe("WP-F/M8 — denylist-политика (серверный дефолт + дельта конфига)", () => {
+  /** Реатальный каталог agents/ репозитория (vitest cwd = server/). */
+  const repoAgentsDir = path.resolve(process.cwd(), "..", "agents");
+
+  test("DEFAULT_AGENT_DISABLED_TOOLS = прежний блок ×11 копий (22 orchestration-имени)", () => {
+    // Регрессионный сторож эквивалентности: до WP-F этот список был продублирован
+    // в config.json каждого агента; после — живёт здесь один раз.
+    expect(DEFAULT_AGENT_DISABLED_TOOLS).toEqual([
+      "cancel_interactive_subagent",
+      "cancel_subagent",
+      "cancel_workflow",
+      "cleanup_subagent_artifacts",
+      "delete_workflow",
+      "get_interactive_subagent_status",
+      "get_subagent_result",
+      "get_subagent_status",
+      "get_workflow_result",
+      "get_workflow_status",
+      "list_orchestrator_agents",
+      "list_subagent_artifacts",
+      "list_workflows",
+      "prune_subagent_jobs",
+      "read_subagent_artifact",
+      "save_workflow",
+      "send_interactive_subagent_message",
+      "subagent_interactive",
+      "subagent_isolated",
+      "subagent_with_context",
+      "update_orchestrator_agent_description",
+      "workflow",
+    ]);
+  });
+
+  test("resolveAgentExcludeTools: дельта мержится с дефолтом; training разблокирует файловые тулы", () => {
+    // Агент без дельты → ровно серверный дефолт
+    expect(resolveAgentExcludeTools(DEFAULT_AGENT_DISABLED_TOOLS, {})).toEqual([...DEFAULT_AGENT_DISABLED_TOOLS]);
+    // Дельта добавляется сверх дефолта (dedup)
+    const merged = resolveAgentExcludeTools(DEFAULT_AGENT_DISABLED_TOOLS, { disabledTools: ["bash", "edit", "write"] });
+    expect(merged).toHaveLength(DEFAULT_AGENT_DISABLED_TOOLS.length + 3);
+    for (const t of ["bash", "edit", "write"]) expect(merged).toContain(t);
+    // Дубликат в дельте не удваивается
+    const dup = resolveAgentExcludeTools(DEFAULT_AGENT_DISABLED_TOOLS, { disabledTools: ["workflow"] });
+    expect(dup.filter((t) => t === "workflow")).toHaveLength(1);
+    // Обучающая сессия: read/write/edit/bash исключаются из denylist
+    const training = resolveAgentExcludeTools(
+      [...DEFAULT_AGENT_DISABLED_TOOLS, "bash", "edit", "write"], { disabledTools: ["bash"] }, true,
+    );
+    for (const t of ["read", "write", "edit", "bash"]) expect(training).not.toContain(t);
+    // Оркестрация закрыта и в training тоже
+    expect(training).toContain("subagent_isolated");
+  });
+
+  test("конфиги реальных агентов: disabledTools — только дельты (таблица эквивалентности)", () => {
+    const agentDirs = fs.readdirSync(repoAgentsDir, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && fs.existsSync(path.join(repoAgentsDir, e.name, "AGENT.md")))
+      .map((e) => e.name)
+      .sort();
+    expect(agentDirs.length).toBeGreaterThanOrEqual(11);
+    for (const id of agentDirs) {
+      const cfg = JSON.parse(fs.readFileSync(path.join(repoAgentsDir, id, "config.json"), "utf8"));
+      const delta: string[] = cfg.disabledTools ?? [];
+      if (id === "feature-planner") {
+        // Единственная дельта в системе: планировщик не пишет файлы/код
+        expect(delta).toEqual(["bash", "edit", "write"]);
+      } else {
+        // Остальные агенты: дельты нет — итог = серверный дефолт (как раньше)
+        expect(delta).toEqual([]);
+      }
+      // Эквивалентность «до/после»: итоговый denylist покрывает прежний блок ×11
+      const finalDeny = resolveAgentExcludeTools(DEFAULT_AGENT_DISABLED_TOOLS, { disabledTools: delta });
+      for (const t of DEFAULT_AGENT_DISABLED_TOOLS) expect(finalDeny).toContain(t);
+    }
+  });
+
+  test("registry: model null/пустая строка/не-строка нормализуются к undefined (= дефолтная модель)", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "wp-f-model-semantics-"));
+    try {
+      const dir = path.join(tmp, "model-semantics");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "AGENT.md"), "# ms");
+      const registry = new AgentRegistry(tmp);
+
+      fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ name: "ms", description: "d", model: null }));
+      registry.reload();
+      expect(registry.get("model-semantics")!.model).toBeUndefined();
+
+      fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ name: "ms", description: "d", model: "" }));
+      registry.reload();
+      expect(registry.get("model-semantics")!.model).toBeUndefined();
+
+      // Не-строковое значение (например, число из ручной правки) тоже → undefined
+      fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ name: "ms", description: "d", model: 42 }));
+      registry.reload();
+      expect(registry.get("model-semantics")!.model).toBeUndefined();
+
+      fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ name: "ms", description: "d", model: "provider/model-x" }));
+      registry.reload();
+      expect(registry.get("model-semantics")!.model).toBe("provider/model-x");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

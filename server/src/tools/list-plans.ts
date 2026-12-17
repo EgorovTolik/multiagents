@@ -2,15 +2,13 @@ import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { PlanManager } from "@multiagents/plan-manager";
 import type { ContextStore } from "../context-store";
-
-function okText(text: string) {
-  return { content: [{ type: "text" as const, text }], details: {} };
-}
+import { toolError, toolOk } from "./plan-utils";
 
 /**
- * Инструмент list_plans — получить список всех планов для текущего контекста.
+ * Инструмент list_plans — получить список планов для текущего контекста.
  * WP-15: типизация planService → публичный метод listPlans из @multiagents/plan-manager
  * (в buildAgentTools передаётся PlanManager.getInstance()).
+ * WP-F/M6-M7: единые хелперы ok/err из plan-utils (ошибки — с isError).
  */
 export function makeListPlansTool(ctxId: string, store: ContextStore, planService: Pick<PlanManager, "listPlans">) {
   return defineTool({
@@ -24,7 +22,7 @@ export function makeListPlansTool(ctxId: string, store: ContextStore, planServic
         const plans = await planService.listPlans(ctxId);
 
         if (plans.length === 0) {
-          return okText("Для этого контекста нет планов. Создайте план через create_plan.");
+          return toolOk("Для этого контекста нет планов. Создайте план через create_plan.");
         }
 
         let output = "Планы для этого контекста:\n\n";
@@ -45,9 +43,9 @@ export function makeListPlansTool(ctxId: string, store: ContextStore, planServic
           }
         }
 
-        return okText(output);
+        return toolOk(output);
       } catch (err) {
-        return okText(`Ошибка получения списка планов: ${String(err)}`);
+        return toolError(`Не удалось получить список планов: ${String(err)}`);
       }
     },
   });

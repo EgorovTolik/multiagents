@@ -20,11 +20,9 @@ export function makeAddStepTool(ctxId: string, store: ContextStore, emit: Emit) 
       ),
     }),
     execute: async (_id, params: { task: string; index?: number; planId?: string }) => {
-      // Валидация параметров
-      if (!params.task || typeof params.task !== 'string' || params.task.trim() === '') {
-        return toolError("Ошибка: параметр 'task' должен быть непустой строкой с описанием задачи. Пример: add_step(task='Реализовать API авторизации')");
-      }
-
+      // WP-F/M6: ручная typeof/trim-валидация убрана — TypeBox-схема (required
+      // Type.String) уже гарантирует Presence/тип; пустой task упрётся в
+      // addStep/структуру плана с той же ошибкой.
       // Получение целевого плана через утилиту
       const target = await getTargetPlan(ctxId, store, { planId: params.planId });
       if ('error' in target) {

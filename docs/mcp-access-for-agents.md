@@ -20,15 +20,18 @@ MCP-серверы конфигурируются один раз на уров�
 
 ## Allowlist инструментов агента
 
-Каждый агент работает только с инструментами из своего allowlist:
+Каждый агент работает с инструментами по denylist-модели (WP-F/M8):
 
 ```
-allowlist = (tools из agents/<id>/config.json)
-          + системные инструменты (route_to_agent, list_agents, ask_user, handoff_file, notify)
+доступно = все pi-инструменты
+         − серверный дефолт-denylist (DEFAULT_AGENT_DISABLED_TOOLS в server/src/registry.ts)
+         − дельта agents/<id>/config.json → disabledTools
+         + кастомные инструменты multiagents (route_to_agent, list_agents, ask_user,
+           artifact_store, notify, list_skills/use_skill, тулы планирования)
 ```
 
-Если в `config.json` агента нет поля `tools`, используется дефолтный набор
-`read`, `bash`, `edit`, `write`. Инструменты вне allowlist (включая MCP-инструменты)
+Поля `tools` (allowlist) в `config.json` больше нет — если ключ встречается в старом
+конфиге, он инертен. Инструменты вне доступного набора (включая MCP-инструменты)
 pi не регистрирует для сессии — агент их физически не видит.
 
 Следовательно, чтобы агенту были доступны MCP:

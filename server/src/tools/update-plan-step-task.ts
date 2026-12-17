@@ -18,15 +18,8 @@ export function makeUpdatePlanStepTaskTool(ctxId: string, store: ContextStore, e
       task: Type.String({ description: "Новое описание задачи" }),
     }),
     execute: async (_id, params) => {
-      // Валидация параметров
-      if (!params.stepId || typeof params.stepId !== 'string' || params.stepId.trim() === '') {
-        return toolError("Ошибка: параметр 'stepId' должен быть непустой строкой с ID шага плана. Получите ID через get_plan_status.");
-      }
-
-      if (!params.task || typeof params.task !== 'string' || params.task.trim() === '') {
-        return toolError("Ошибка: параметр 'task' должен быть непустой строкой с новым описанием задачи.");
-      }
-
+      // WP-F/M6: ручная typeof/trim-валидация убрана — TypeBox гарантирует
+      // presence/тип; неизвестный stepId упрётся в setStepTask с той же ошибкой.
       // Получение целевого плана через утилиту
       const target = await getTargetPlan(ctxId, store);
       if ('error' in target) {

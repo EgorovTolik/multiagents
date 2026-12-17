@@ -17,14 +17,8 @@ export function makeAddSubtaskTool(ctxId: string, store: ContextStore) {
       task: Type.String({ description: "Описание новой подзадачи" }),
     }),
     execute: async (_id, params) => {
-      // Валидация параметров
-      if (!params.parentStepId || typeof params.parentStepId !== 'string' || params.parentStepId.trim() === '') {
-        return toolError("Ошибка: параметр 'parentStepId' должен быть непустой строкой с ID родительского шага. Получите ID через get_plan_status.");
-      }
-      if (!params.task || typeof params.task !== 'string' || params.task.trim() === '') {
-        return toolError("Ошибка: параметр 'task' должен быть непустой строкой с описанием подзадачи.");
-      }
-
+      // WP-F/M6: ручная typeof/trim-валидация убрана — TypeBox гарантирует
+      // presence/тип; неизвестный parentStepId упрётся в addSubStep с той же ошибкой.
       // Получение целевого плана через утилиту
       const target = await getTargetPlan(ctxId, store);
       if ('error' in target) {

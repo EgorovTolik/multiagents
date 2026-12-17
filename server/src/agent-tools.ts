@@ -19,14 +19,7 @@ import { makeDeletePlanTool } from "./tools/delete-plan";
 import { makeUpdatePlanStepTaskTool } from "./tools/update-plan-step-task";
 import { makeListPlansTool } from "./tools/list-plans";
 import { makeSetActivePlanTool } from "./tools/set-active-plan";
-
-function okText(text: string) {
-  return { content: [{ type: "text" as const, text }], details: {} };
-}
-
-function errText(text: string) {
-  return { content: [{ type: "text" as const, text: `Ошибка: ${text}` }], details: { isError: true } };
-}
+import { toolError, toolOk } from "./tools/plan-utils";
 
 /** Максимум попыток инкремента номера файла при коллизии (защита от бесконечного цикла). */
 const MAX_FILE_NUM_ATTEMPTS = 1000;
@@ -84,7 +77,7 @@ export function makeListAgentsTool(registry: AgentRegistry) {
     parameters: Type.Object({}),
     execute: async () => {
       const lines = registry.list().map((a) => `- ${a.id}: ${a.description}`);
-      return okText("Агенты системы:\n" + lines.join("\n"));
+      return toolOk("Агенты системы:\n" + lines.join("\n"));
     },
   });
 }
@@ -113,15 +106,15 @@ export function makeRouteTool(ctxId: string, agentId: string, store: ContextStor
     execute: async (_id, params) => {
       const ctx = store.get(ctxId);
       if (ctx?.trainingAgentId) {
-        return errText("Во время обучающей сессии передача задач другим агентам запрещена. Объясни пользователю, что ты сам продолжишь работу.");
+        return toolError("Во время обучающей сессии передача задач другим агентам запрещена. Объясни пользователю, что ты сам продолжишь работу.");
       }
 
       // Валидация параметров
       if (params.type === "task" && (!params.title || !params.body)) {
-        return errText("Для type='task' обязательны параметры title и body");
+        return toolError("Для type='task' обязательны параметры title и body");
       }
       if (params.type === "result" && (!params.body)) {
-        return errText("Для type='result' обязателен параметр body");
+        return toolError("Для type='result' обязателен параметр body");
       }
 
       // WP-6/M7: title у result может отсутствовать — фолбэк вместо «Результат: undefined».
@@ -130,13 +123,13 @@ export function makeRouteTool(ctxId: string, agentId: string, store: ContextStor
 
       const target = registry.get(params.agentId);
       if (!target) {
-        return errText(`Агент "${params.agentId}" не найден. Доступны: ${registry.list().map((a) => a.id).join(", ")}`);
+        return toolError(`Агент "${params.agentId}" не найден. Доступны: ${registry.list().map((a) => a.id).join(", ")}`);
       }
       if (params.agentId === agentId) {
-        return errText("Этот диалог уже обрабатывает данный агент");
+        return toolError("Этот диалог уже обрабатывает данный агент");
       }
       if (!ctx || ctx.handoffs.length >= maxHandoffs) {
-        return errText(`Достигнут лимит передач в цепочке (${maxHandoffs}). Продолжи работу сам.`);
+        return toolError(`Достигнут лимит передач в цепочке (${maxHandoffs}). Продолжи работу сам.`);
       }
 
       // Создаём файл задания или результата
@@ -158,11 +151,11 @@ export function makeRouteTool(ctxId: string, agentId: string, store: ContextStor
         } else {
           fileNum = ctx.taskCounter ?? 0;
         }
-        if (fileNum === 0) return errText("Нет активного задания для этого агента. Сначала создайте задачу через route_to_agent(type='task')");
+        if (fileNum === 0) return toolError("Нет активного задания для этого агента. Сначала создайте задачу через route_to_agent(type='task')");
       }
 
       const written = writeTaskOrResultFile(ctxDir, params.type, fileNum, title, params.body);
-      if ("error" in written) return errText(written.error);
+      if ("error" in written) return toolError(written.error);
       const { filePath, fileNum: writtenNum } = written;
 
       // Синхронизация счётчика: taskCounter догоняет фактически занятые номера.
@@ -192,7 +185,7 @@ export function makeRouteTool(ctxId: string, agentId: string, store: ContextStor
       store.save(ctx);
       emit({ type: "handoff_pending", ctxId, handoff });
 
-      return okText(
+      return toolOk(
         `Передача запланирована: задача «${title}» будет передана агенту "${params.agentId}" (${target.description}). ` +
           `Файл задания создан: ${filePath}. Пользователь видит передачу в интерфейсе и может её отменить. Заверши текущий ход.`,
       );
@@ -222,7 +215,7 @@ export function makeAskUserTool(ctxId: string, agentId: string, store: ContextSt
       };
       store.appendMessage(ctxId, sysMsg);
       emit({ type: "message", ctxId, message: sysMsg });
-      return okText(`Вопрос отправлен пользователю: «${params.question}». ХОД ЗАВЕРШЁН — ответ пользователя придёт в следующем сообщении.`);
+      return toolOk(`Вопрос отправлен пользователю: «${params.question}». ХОД ЗАВЕРШЁН — ответ пользователя придёт в следующем сообщении.`);
     },
   });
 }
@@ -244,7 +237,7 @@ export function makeSharedStoreTool(sharedDir: string) {
           "utf8",
         );
       }
-      return okText(
+      return toolOk(
         `Общее хранилище артефактов: ${sharedDir}\nИндекс: ${indexPath}\n\nПротокол работы:\n` +
           `1. Сначала прочитай INDEX.md — возможно, нужное уже лежит в хранилище.\n` +
           `2. Свои артефакты клади в отдельный подкаталог: строчные буквы, дефисы.\n` +
@@ -254,7 +247,7 @@ export function makeSharedStoreTool(sharedDir: string) {
   });
 }
 
-export function makeCreateAgentTool(registry: AgentRegistry, agentsDir: string, emit: Emit, defaultDisabledToolNames: () => Promise<string[]>) {
+export function makeCreateAgentTool(registry: AgentRegistry, agentsDir: string, emit: Emit) {
   return defineTool({
     name: "create_agent",
     label: "Создать агента",
@@ -283,22 +276,14 @@ export function makeCreateAgentTool(registry: AgentRegistry, agentsDir: string, 
           rules: Array.isArray(params.rules) ? params.rules : undefined,
           skills: Array.isArray(params.skills) ? params.skills : undefined,
         });
-        try {
-          const disabled = await defaultDisabledToolNames();
-          if (disabled.length > 0) {
-            const cfgPath = path.join(agentsDir, def.id, "config.json");
-            const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
-            cfg.disabledTools = disabled;
-            fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
-          }
-        } catch (e) {
-          console.error("[runner] не удалось записать denylist нового агента:", e);
-        }
+        // WP-F/M8: denylist нового агента больше НЕ пишется в config.json —
+        // серверный дефолт (DEFAULT_AGENT_DISABLED_TOOLS) применяется автоматически
+        // при создании pi-сессии; в конфиге остаются только индивидуальные отклонения.
         registry.reload();
         emit({ type: "agents", agents: registry.list() });
-        return okText(`Агент "${def.id}" создан и зарегистрирован. Директория: ${path.join(agentsDir, def.id)}`);
+        return toolOk(`Агент "${def.id}" создан и зарегистрирован. Директория: ${path.join(agentsDir, def.id)}`);
       } catch (e) {
-        return errText(e instanceof Error ? e.message : String(e));
+        return toolError(e instanceof Error ? e.message : String(e));
       }
     },
   });
@@ -317,9 +302,9 @@ export function makeDeleteAgentTool(registry: AgentRegistry, emit: Emit) {
       try {
         registry.delete(params.name);
         emit({ type: "agents", agents: registry.list() });
-        return okText(`Агент "${params.name}" удалён.`);
+        return toolOk(`Агент "${params.name}" удалён.`);
       } catch (e) {
-        return errText(e instanceof Error ? e.message : String(e));
+        return toolError(e instanceof Error ? e.message : String(e));
       }
     },
   });
@@ -339,13 +324,20 @@ export function makeNotifyTool(emit: Emit, ctxId: string) {
     }),
     execute: async (_id, params) => {
       emit({ type: "agent_notification", ctxId, message: params.message, sticky: params.sticky });
-      return okText(`Уведомление отправлено: "${params.message}"`);
+      return toolOk(`Уведомление отправлено: "${params.message}"`);
     },
   });
 }
 
-/** Фабрика всех инструментов агента. */
-export function buildAgentTools(ctxId: string, agentId: string, def: AgentDef, store: ContextStore, registry: AgentRegistry, emit: Emit, sharedDir: string, agentsDir: string, maxHandoffs: number, defaultDisabledToolNames: () => Promise<string[]>, skillInjector: SkillInjector, sessionsKey: () => string, sessionManager?: HandoffIdSource) {
+/** Фабрика всех инструментов агента.
+ *
+ * WP-F/M8: denylist-политика живёт на сервере (DEFAULT_AGENT_DISABLED_TOOLS в
+ * registry.ts) + дельта конфига агента; merge исключений выполняется в
+ * session-manager. Поэтому фабрика больше НЕ получает defaultDisabledToolNames —
+ * filter по deniedNames работает только по дельте def.disabledTools (имена
+ * кастомных тулов планирования/оркестрации не пересекаются с denylist'ом).
+ */
+export function buildAgentTools(ctxId: string, agentId: string, def: AgentDef, store: ContextStore, registry: AgentRegistry, emit: Emit, sharedDir: string, agentsDir: string, maxHandoffs: number, skillInjector: SkillInjector, sessionsKey: () => string, sessionManager?: HandoffIdSource) {
   const manager = PlanManager.getInstance();
   const tools = [
     makeListAgentsTool(registry),
@@ -368,7 +360,7 @@ export function buildAgentTools(ctxId: string, agentId: string, def: AgentDef, s
     makeUpdatePlanStepTaskTool(ctxId, store, emit),
   ];
   if (agentId === "agent-creator") {
-    tools.push(makeCreateAgentTool(registry, agentsDir, emit, defaultDisabledToolNames));
+    tools.push(makeCreateAgentTool(registry, agentsDir, emit));
     tools.push(makeDeleteAgentTool(registry, emit));
   }
   const deniedNames = new Set(def.disabledTools ?? []);

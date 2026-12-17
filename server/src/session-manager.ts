@@ -8,6 +8,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 import type { AgentDef, AgentRegistry } from "./registry.js";
+import { resolveAgentExcludeTools } from "./registry.js";
 import type { ModelRuntimeInstance, PiModel } from "./providers.js";
 import type { ContextStore, Message } from "./context-store.js";
 import type { PromptBuilder } from "./prompt-builder.js";
@@ -90,21 +91,26 @@ export class AgentSessionManager {
     const key = this.key(ctxId, agentId);
 
     const ctxDir = this.getCtxDir(ctxId);
-    let excludeTools = def.disabledTools ?? [];
+    // WP-F/M8: итоговый denylist = серверный дефолт ∪ индивидуальная дельта
+    // конфига агента (resolveAgentExcludeTools в registry.ts; док —
+    // DEFAULT_AGENT_DISABLED_TOOLS). Раньше дефолт был продублирован в
+    // config.json каждого агента; теперь в конфигах только отклонения.
+    let excludeTools: string[];
     try {
       const ctx = this.ctxStore.get(ctxId);
-      if (ctx?.trainingAgentId) {
-        excludeTools = excludeTools.filter((t) => !["read", "write", "edit", "bash"].includes(t));
-      }
+      excludeTools = resolveAgentExcludeTools(
+        await defaultDisabledToolNames(), def, !!ctx?.trainingAgentId,
+      );
     } catch (e) {
       logger.debug(`[ctxId:${ctxId}] не удалось прочитать контекст при построении excludeTools`, e);
+      excludeTools = resolveAgentExcludeTools(await defaultDisabledToolNames(), def);
     }
 
     const customTools = this.buildTools(
       ctxId, agentId, def,
       this.ctxStore, this.registry, emit,
       sharedDir, agentsDir,
-      maxHandoffs, defaultDisabledToolNames, this.skillInjector, () => key,
+      maxHandoffs, this.skillInjector, () => key,
       this,
     );
 

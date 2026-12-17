@@ -25,6 +25,66 @@ export interface AgentSkill {
   path: string;
 }
 
+/**
+ * WP-F/M8 (denylist ×11 копий): СЕРВЕРНЫЙ дефолт-denylist — orchestration-инструменты
+ * (субагенты/workflow/handoff-менеджмент pi SDK), которые отключены у ВСЕХ агентов
+ * системы по умолчанию. Раньше этот список был продублирован в config.json каждого
+ * из 11 агентов; теперь он живёт в одном месте (сервер), а в конфигах агентов
+ * остаются только индивидualьные отклонения (`disabledTools` = ДЕЛЬТА).
+ *
+ * Семантика (задокументирована здесь как источник истины):
+ * - Итоговый denylist агента = серверный дефолт ∪ agents/<id>/config.json#disabledTools.
+ * - `disabledTools` в конфиге — только ДОПОЛНИТЕЛЬНЫЕ запреты (дельта); ключ может
+ *   отсутствовать или быть пустым. "Разрешить" инструмент через дельту нельзя —
+ *   серверный дефолт применяется всегда (устранить запрет можно правкой сервера).
+ * - Конфиг агента без `disabledTools` получает ровно серверный дефолт.
+ * - Merge выполняется в session-manager.createSession() (excludeTools pi-сессии)
+ *   и подстрахован runner.defaultDisabledToolNames() (этот константный список —
+ *   его фолбэк, если динамический список pi-инструментов недоступен).
+ */
+export const DEFAULT_AGENT_DISABLED_TOOLS: readonly string[] = [
+  "cancel_interactive_subagent",
+  "cancel_subagent",
+  "cancel_workflow",
+  "cleanup_subagent_artifacts",
+  "delete_workflow",
+  "get_interactive_subagent_status",
+  "get_subagent_result",
+  "get_subagent_status",
+  "get_workflow_result",
+  "get_workflow_status",
+  "list_orchestrator_agents",
+  "list_subagent_artifacts",
+  "list_workflows",
+  "prune_subagent_jobs",
+  "read_subagent_artifact",
+  "save_workflow",
+  "send_interactive_subagent_message",
+  "subagent_interactive",
+  "subagent_isolated",
+  "subagent_with_context",
+  "update_orchestrator_agent_description",
+  "workflow",
+];
+
+/**
+ * WP-F/M8: расчёт итогового denylist'а pi-сессии (чистая функция — юнит-тесты).
+ * Итог = серверный дефолт ∪ дельта конфига агента (dedup). Для обучающих
+ * сессий read/write/edit/bash разблокируются (исключаются из excludeTools) —
+ * обучение требует файловой работы.
+ */
+export function resolveAgentExcludeTools(
+  serverDefaults: readonly string[],
+  def: Pick<AgentDef, "disabledTools">,
+  trainingContext = false,
+): string[] {
+  let merged = [...new Set([...serverDefaults, ...(def.disabledTools ?? [])])];
+  if (trainingContext) {
+    merged = merged.filter((t) => !["read", "write", "edit", "bash"].includes(t));
+  }
+  return merged;
+}
+
 export interface AgentDef {
   id: string;
   name: string;
@@ -32,8 +92,22 @@ export interface AgentDef {
   systemPrompt: string;
   rules: string[];
   skills: AgentSkill[];
+  /**
+   * Модель агента ("provider/model-id") или undefined → дефолтная модель сервера.
+   *
+   * WP-F/M8 — семантика `model` в config.json зафиксирована:
+   * - `"model": "<spec>"` — явная модель (например git-manager: "eac-basalt/Inkling 2 Mini");
+   * - ключ ОТСУТСТВУЕТ, `null`, пустая строка или не-строка — ЭКВИВАЛЕНТНЫ:
+   *   модель не задана → runner.resolveModel() берёт дефолтную модель сервера.
+   *   Registry нормализует любое не-нестроковое значение к undefined уже при
+   *   загрузке, поэтому рантайм-код может полагаться только на `string | undefined`.
+   */
   model?: string;
-  /** Отключённые инструменты pi (denylist). Всё, что не указано — включено. */
+  /**
+   * ИНДИВИДУАЛЬНАЯ дельта denylist'а (см. DEFAULT_AGENT_DISABLED_TOOLS выше):
+   * только ДОПОЛНИТЕЛЬНЫЕ к серверному дефолту запреты (напр. у feature-planner —
+   * bash/edit/write). Итоговый denylist = серверный дефолт ∪ эта дельта.
+   */
   disabledTools?: string[];
   thinkingLevel?: string;
   /** Забывать pi-сессию после завершения шага (при передаче чата другому агенту). */
@@ -118,7 +192,9 @@ export class AgentRegistry {
         systemPrompt,
         rules,
         skills,
-        model: cfg.model,
+        // WP-F/M8: null/пустая строка/не-строка → undefined («модель не задана»);
+        // дальше runner.resolveModel() подставляет дефолтную модель. См. док AgentDef.model.
+        model: typeof cfg.model === "string" && cfg.model.trim() !== "" ? cfg.model : undefined,
         disabledTools: Array.isArray(cfg.disabledTools) ? cfg.disabledTools : undefined,
         thinkingLevel: cfg.thinkingLevel,
         forgetSessionAfterStep: cfg.forgetSessionAfterStep === true,

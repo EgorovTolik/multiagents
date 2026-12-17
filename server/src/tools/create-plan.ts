@@ -4,6 +4,7 @@ import type { ContextStore } from "../context-store";
 import { PlanManager } from "@multiagents/plan-manager";
 
 import type { Emit } from "../runner.ts";
+import { toolError, toolOk } from "./plan-utils";
 
 export function makeCreatePlanTool(ctxId: string, store: ContextStore, emit: Emit) {
   return defineTool({
@@ -20,7 +21,7 @@ export function makeCreatePlanTool(ctxId: string, store: ContextStore, emit: Emi
     execute: async (_id, params: { title: string; description?: string }) => {
       const ctx = store.get(ctxId);
       if (!ctx) {
-        return { content: [{ type: "text" as const, text: `Ошибка: контекст ${ctxId} не найден` }], details: {} };
+        return toolError(`Контекст ${ctxId} не найден`);
       }
 
       try {
@@ -38,12 +39,9 @@ export function makeCreatePlanTool(ctxId: string, store: ContextStore, emit: Emi
         // Отправляем событие создания плана в UI
         emit({ type: "plan_created", ctxId, planId: plan.id });
 
-        return {
-          content: [{ type: "text" as const, text: `План создан: "${plan.title}" (ID: ${plan.id}). План установлен как активный для этого контекста.` }],
-          details: {}
-        };
+        return toolOk(`План создан: "${plan.title}" (ID: ${plan.id}). План установлен как активный для этого контекста.`);
       } catch (err) {
-        return { content: [{ type: "text" as const, text: `Ошибка создания плана: ${String(err)}` }], details: {} };
+        return toolError(`Не удалось создать план: ${String(err)}`);
       }
     },
   });

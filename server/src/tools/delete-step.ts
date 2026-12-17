@@ -17,11 +17,8 @@ export function makeDeleteStepTool(ctxId: string, store: ContextStore, emit: Emi
       stepId: Type.String({ description: "ID шага, который нужно удалить" }),
     }),
     execute: async (_id, params) => {
-      // Валидация параметров
-      if (!params.stepId || typeof params.stepId !== 'string' || params.stepId.trim() === '') {
-        return toolError("Ошибка: параметр 'stepId' должен быть непустой строкой с ID шага для удаления. Получите ID через get_plan_status.");
-      }
-
+      // WP-F/M6: ручная typeof/trim-валидация stepId убрана (TypeBox гарантирует
+      // presence/тип); неизвестный stepId упрётся в findStepById с той же ошибкой.
       // Получение целевого плана через утилиту
       const target = await getTargetPlan(ctxId, store);
       if ('error' in target) {

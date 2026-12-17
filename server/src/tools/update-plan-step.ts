@@ -12,21 +12,16 @@ export function makeUpdatePlanStepTool(ctxId: string, store: ContextStore, emit:
     name: "update_plan_step",
     label: "Обновить шаг плана",
     description:
-      "Обновить статус или информацию о шаге текущего активного плана.",
+      "Обновить статус шага текущего активного плана.",
     parameters: Type.Object({
       stepId: Type.String({ description: "ID шага плана" }),
-      status: Type.Optional(
-        Type.Enum({ pending: "pending", in_progress: "in_progress", done: "done", blocked: "blocked" }, {
-          description: "Новый статус шага (по умолчанию не меняется)"
-        })
-      ),
+      status: Type.Enum({ pending: "pending", in_progress: "in_progress", done: "done", blocked: "blocked" }, {
+        description: "Новый статус шага (обязателен)"
+      }),
     }),
     execute: async (_id, params) => {
-      // Валидация параметров
-      if (!params.stepId || typeof params.stepId !== 'string' || params.stepId.trim() === '') {
-        return toolError("Ошибка: параметр 'stepId' должен быть непустой строкой с ID шага плана. Получите ID через get_plan_status.");
-      }
-
+      // WP-F/M6: ручная typeof/trim-валидация убрана — TypeBox гарантирует
+      // presence/тип; неизвестный stepId упрётся в setStepStatus с той же ошибкой.
       // Получение целевого плана через утилиту
       const target = await getTargetPlan(ctxId, store);
       if ('error' in target) {
@@ -42,7 +37,9 @@ export function makeUpdatePlanStepTool(ctxId: string, store: ContextStore, emit:
           emit({ type: "plan_updated", ctxId, planId: target.planId });
           return toolOk(`Статус шага ${stepId} обновлен на "${status}".`);
         } else {
-          return toolError("Ошибка: параметр status не указан.");
+          // L1: описание тула раньше обещало «статус по умолчанию не меняется», а
+          // код требовал status — описание приведено к поведению (status обязателен).
+          return toolError("Параметр status обязателен — укажите новый статус шага.");
         }
       } catch (err) {
         return toolError(`Ошибка обновления шага плана: ${String(err)}`);
