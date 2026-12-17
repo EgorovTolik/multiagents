@@ -26,53 +26,54 @@ const TOKEN = "allowlist-test-token-xyz";
 
 // ─── resolveAllowedOrigins ───────────────────────────────────────────────────
 
-describe("resolveAllowedOrigins — конфиг + env fallback", () => {
+describe("resolveAllowedOrigins — конфиг + env matrix (Wave S2: origins + strictLoopback)", () => {
   it("секция auth.allowedOrigins (массив строк) → нормализованные origins", () => {
-    const list = resolveAllowedOrigins({ auth: { allowedOrigins: ["http://localhost:5173", "https://app.example.com"] } });
-    expect(list).toEqual(["http://localhost:5173", "https://app.example.com"]);
+    const res = resolveAllowedOrigins({ auth: { allowedOrigins: ["http://localhost:5173", "https://app.example.com"] } });
+    expect(res.origins).toEqual(["http://localhost:5173", "https://app.example.com"]);
+    expect(res.strictLoopback).toBe(false);
   });
 
   it("корневой allowedOrigins — массив или comma-separated строка", () => {
-    expect(resolveAllowedOrigins({ allowedOrigins: ["http://a.test:1", "http://b.test:2"] })).toEqual([
+    expect(resolveAllowedOrigins({ allowedOrigins: ["http://a.test:1", "http://b.test:2"] }).origins).toEqual([
       "http://a.test:1",
       "http://b.test:2",
     ]);
-    expect(resolveAllowedOrigins({ allowedOrigins: "http://a.test:1, http://b.test:2" })).toEqual([
+    expect(resolveAllowedOrigins({ allowedOrigins: "http://a.test:1, http://b.test:2" }).origins).toEqual([
       "http://a.test:1",
       "http://b.test:2",
     ]);
   });
 
-  it("env MULTIAGENTS_ALLOWED_ORIGINS (comma-separated) — fallback при пустом конфиге", () => {
-    expect(resolveAllowedOrigins({}, "http://localhost:5173,https://x.test")).toEqual([
+  it("env MULTIAGENTS_ALLOWED_ORIGINS (comma-separated) — consulted при незаданном конфиге", () => {
+    expect(resolveAllowedOrigins({}, "http://localhost:5173,https://x.test").origins).toEqual([
       "http://localhost:5173",
       "https://x.test",
     ]);
     // Конфиг приоритетнее env: env игнорируется, если из конфига что-то распарсилось.
-    expect(resolveAllowedOrigins({ allowedOrigins: ["http://from-config.test"] }, "http://from-env.test")).toEqual([
-      "http://from-config.test",
-    ]);
+    expect(
+      resolveAllowedOrigins({ allowedOrigins: ["http://from-config.test"] }, "http://from-env.test").origins,
+    ).toEqual(["http://from-config.test"]);
   });
 
-  it("пустой/отсутствующий список → [] (текущее поведение, обратная совместимость)", () => {
-    expect(resolveAllowedOrigins({})).toEqual([]);
-    expect(resolveAllowedOrigins({ allowedOrigins: [] })).toEqual([]);
-    expect(resolveAllowedOrigins({ auth: {} }, "  ")).toEqual([]);
-    expect(resolveAllowedOrigins({ allowedOrigins: 42 })).toEqual([]);
+  it("ничего не задано → [] + эвристика (strictLoopback=false, trade-off #30)", () => {
+    expect(resolveAllowedOrigins({})).toEqual({ origins: [], strictLoopback: false });
+    expect(resolveAllowedOrigins({ auth: {} }, "  ")).toEqual({ origins: [], strictLoopback: false });
+    // Пустой env (blank) — не источник.
+    expect(resolveAllowedOrigins({}, "")).toEqual({ origins: [], strictLoopback: false });
   });
 
   it("битые/non-http(s)-entry пропускаются; дедупликация после нормализации", () => {
-    expect(
-      resolveAllowedOrigins({
-        allowedOrigins: [
-          "http://localhost:5173/", // trailing slash → нормализуется
-          "HTTP://LOCALHOST:5173", // регистр → тот же origin, дедуп
-          "ws://evil.test", // не http(s) → пропуск
-          "not a url",
-          "",
-        ],
-      }),
-    ).toEqual(["http://localhost:5173"]);
+    const res = resolveAllowedOrigins({
+      allowedOrigins: [
+        "http://localhost:5173/", // trailing slash → нормализуется
+        "HTTP://LOCALHOST:5173", // регистр → тот же origin, дедуп
+        "ws://evil.test", // не http(s) → пропуск + warn
+        "not a url", // пропуск + warn
+        "",
+      ],
+    });
+    expect(res.origins).toEqual(["http://localhost:5173"]);
+    expect(res.strictLoopback).toBe(false);
   });
 });
 

@@ -299,6 +299,12 @@ export class Plan {
     // WP-E/M4: снапшот {mtimeMs, size} файла на момент загрузки — для
     // проверки устаревания кэша в PlanManager (re-read-before-save).
     this._diskSnapshot = null;
+    // WP-S1 (#4): force-stale-метка кэш-записи. Ставится при откате
+    // applyEditBatch после partial commit (embedded save прошёл, root-save упал):
+    // диск новее откаченной памяти, а успешный save() обновил _diskSnapshot,
+    // из-за чего план выглядел «fresh». _isCacheStale/_isCacheStaleSync
+    // считают такой план устаревшим без stat. Снимается успешным save().
+    this._forceStale = false;
   }
 
   /**
@@ -403,6 +409,10 @@ export class Plan {
     // если между нашим rename и stat успел записать другой процесс — значение
     // окажется «слегка устаревшим», и кэш консервативно перечитается с диска.
     await this._refreshDiskSnapshot();
+    // WP-S1 (#4): после собственного успешного save память и диск снова
+    // сошлись — снимаем force-stale-метку, поставленную откатом батча
+    // (см. catch в _applyEditBatchLocked).
+    this._forceStale = false;
   }
 
   /**
@@ -767,8 +777,11 @@ export class Plan {
    *
    * Долг (принятый): multi-file транзакция через embedded-подпланы не
    * атомарна между ФАЙЛАМИ — если save embedded прошёл, а save корня упал,
-   * память откатится, но файл embedded останется записанным. Кросс-файловая
-   * атомарность потребовала бы two-phase commit — вне объёма.
+   * память откатится, но файл embedded останется записанным (partial-new
+   * disk state). Кросс-файловая атомарность потребовала бы two-phase commit
+   * — вне объёма. WP-S1 (#4): при таком rollback кэш-запись каждого
+   * затронутого embedded помечается force-stale (_forceStale), чтобы
+   * rolled-back memory не выдавалась как «fresh» поверх диска.
    * @param {object} ops
    * @param {string} [ops.title] - новое название (валидацией занимается вызывающий)
    * @param {string} [ops.description]
@@ -785,10 +798,12 @@ export class Plan {
   /**
    * @private WP-R3c: найти шаг по id в дереве (inline/вложенные/embedded) БЕЗ
    * сохранения, возвращая и контейнер для splice: { step, list, index, owner }.
-   * owner — Plan-владелец списка (корневой план ИЛИ embedded-подплан), нужен
-   * для dirty-tracking и refscan при удалении. Порядок обхода зеркалит
-   * findStepById (сначала прямые попадания в списке, затем inline-рекурсия,
-   * затем embedded через owner.plan()).
+   * owner — контейнер списка (Planroot/embedded-плана ИЛИ PlanStep'а с
+   * inline-детьми), нужен для dirty-tracking и refscan при удалении. S1:
+   * снапшоты/save/refscan используют только Plan-контейнеры — owner
+   * нормализуется до ближайшего Plan через _nearestPlanContainer().
+   * Порядок обхода зеркалит findStepById (сначала прямые попадания в списке,
+   * затем inline-рекурсия, затем embedded через owner.plan()).
    * @param {string} stepId
    * @param {Plan|PlanStep} owner - текущий узел-владелец списка
    * @param {number} [_depth] guard циклов planFile
@@ -799,6 +814,10 @@ export class Plan {
     const list = owner instanceof Plan ? owner.steps : owner._steps;
     for (let i = 0; i < list.length; i++) {
       const step = list[i];
+      // WP-S1 (#14 — решение:留下): re-parenting оставлен — идемпотентен в норме
+      // (owner — фактический контейнер списка; тот же переназначитель есть у
+      // findStepById), и load-bearing для нормализации D-S1: touchContainer
+      // поднимается по parentPlan от inline-owner'а до ближайшего Plan.
       step.parentPlan = owner;
       if (step.id === stepId) return { step, list, index: i, owner };
     }
@@ -824,6 +843,27 @@ export class Plan {
       }
     }
     return null;
+  }
+
+  /**
+   * @private WP-S1 (#3/R1 / D-S1): нормализовать owner списка шагов до
+   * nearest Plan-контейнера. Owner в _locateBatchTarget может быть PlanStep'ом
+   * (inline-ветка), а снапшотить/Save'ить/восстанавливать можно только Plan:
+   * у PlanStep нет _restoreInPlace (catch-rollback батча падал бы с TypeError,
+   * маскируя исходную ошибку), а его save() делегирует вверх по parentPlan к
+   * корню — «один save на файл» ломался. Подъём по parentPlan (проставлены
+   * обходом _locateBatchTarget/findStepById — идемпотентно, см. #14) с
+   * depth-guard на случай цикла parentPlan. Без Plan-владельца → null.
+   * @param {Plan|PlanStep} node
+   * @returns {Plan|null}
+   */
+  _nearestPlanContainer(node) {
+    let p = node;
+    let depth = 0;
+    while (!(p instanceof Plan) && p && depth++ <= MAX_NESTING_DEPTH) {
+      p = p.parentPlan || null;
+    }
+    return p instanceof Plan ? p : null;
   }
 
   /**
@@ -867,12 +907,21 @@ export class Plan {
     /** @type {Map<Plan, object>} embedded Plan -> его raw toJSON */
     const embedSnapshots = new Map();
     const dirtyEmbedded = new Set();
+    /** WP-S1 (#4): embedded-контейнеры, чей save() успешно завершился в save-фазе */
+    const committedEmbedded = new Set();
+    // WP-S1 (#3/R1 / D-S1): owner списка может быть PlanStep'ом (inline-ветка
+    // _locateBatchTarget) — нормализуем до nearest Plan через parentPlan.
+    // Снапшотятся/Save'ятся только Plan-контейнеры; корень покрыт отдельным
+    // rawRoot-снапшотом и в dirtyEmbedded не попадает. PlanStep больше не
+    // попадает в dirtyEmbedded: раньше его save() делегировался вверх по
+    // parent-цепочке (redundant-сэйвы), а _restoreInPlace отсутствовал.
     const touchContainer = (owner) => {
-      if (owner === this) return;
-      if (!embedSnapshots.has(owner)) {
-        embedSnapshots.set(owner, JSON.parse(JSON.stringify(owner.toJSON())));
+      const container = this._nearestPlanContainer(owner);
+      if (!container || container === this) return;
+      if (!embedSnapshots.has(container)) {
+        embedSnapshots.set(container, JSON.parse(JSON.stringify(container.toJSON())));
       }
-      dirtyEmbedded.add(owner);
+      dirtyEmbedded.add(container);
     };
 
     let addedStepId = null;
@@ -918,18 +967,44 @@ export class Plan {
         touchContainer(found.owner);
         found.list.splice(found.index, 1);
         if (found.step.planFile) {
-          orphanCandidates.push({ planFile: found.step.planFile, owner: found.owner });
+          // WP-S1 (#3/R1): owner-нормализация и для refscan — иначе shared-
+          // ссылка на файл подплана ВНУТРИ embedded-дерева (raw owner —
+          // PlanStep внутри подплана) не находилась бы сканом собственного
+          // дерева контейнера и сирота удалялась бы при живой ссылке.
+          orphanCandidates.push({
+            planFile: found.step.planFile,
+            owner: this._nearestPlanContainer(found.owner) ?? found.owner
+          });
         }
       }
 
       // --- Фаза сохранения: по одному save на файл (embedded → корень) ---
-      for (const p of dirtyEmbedded) await p.save();
+      for (const p of dirtyEmbedded) {
+        await p.save();
+        committedEmbedded.add(p); // WP-S1 (#4): файл реально записан — кандидат на force-stale
+      }
       await this.save();
     } catch (e) {
-      // Zero-mutation откат: диск не тронут (save'ов ещё не было либо они
-      // ниже по стеку), память восстанавливается из снапшотов.
+      // Zero-mutation откат памяти: диск не тронут ЛИБО partial-commit'нут
+      // (см. force-stale ниже). Память восстанавливается из снапшотов.
       this._restoreInPlace(rawRoot);
-      for (const [plan, raw] of embedSnapshots) plan._restoreInPlace(raw);
+      for (const [plan, raw] of embedSnapshots) {
+        plan._restoreInPlace(raw);
+        // WP-S1 (#4): force-stale ТОЛЬКО для контейнеров, чей save() реально
+        // ЗАКОММИЧЕН до падения (committedEmbedded). Save-фаза пишет embedded
+        // ПЕРЕД root-save: если embedded-save прошёл, а root-save упал — после
+        // отката диск НОВЕЕ памяти, и успешный save() обновил его
+        // _diskSnapshot → план выглядел бы «fresh» поверх более свежего диска.
+        // Force-stale-метка заставляет кэш evict'нуть запись (_isCacheStale/
+        // _Sync → true): getCachedPlan вернёт null, loadPlan/loadPlanByFile
+        // перечитает диск — rolled-back memory больше не маскирует divergence.
+        // Если ошибка случилась ДО/ВО ВРЕМЯ save-фазы (ошибка применения или
+        // собственный save embedded упал — его temp/rename не доехал), диск не
+        // тронут: откаченная память ≡ диск → force-stale не нужен (identity
+        // кэша и r3c-семантика «перечитать — тот же объект» сохраняются).
+        // (Partial-new disk state — задокументированный multi-file долг.)
+        if (committedEmbedded.has(plan)) plan._forceStale = true;
+      }
       throw e;
     }
 

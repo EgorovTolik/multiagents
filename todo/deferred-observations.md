@@ -89,3 +89,18 @@
   пуст), т.е. расхождение фактически закрыто предыдущими волнами.
 - **Действие:** наблюдение закрыто; если абсолютные пути вернутся в AGENT.md —
   правило 01 («путь только из системного промпта») приоритетнее.
+
+## plan-manager: multi-file atomicity applyEditBatch через embedded-подпланы (#9/#4, частичное закрытие Wave S1)
+
+- **Статус:** частичный долг сохранён (Wave S1 закрыл только masking-аспект)
+- **Описание:** батч правок Plan.applyEditBatch пишет embedded-подпланы ДО корня. Если
+  embedded save прошёл, а root-save упал — файл embedded остаётся с partial-new состоянием
+  (two-phase commit между файлами вне объёма). WP-S1 (#4) добавил force-stale-метку
+  `_forceStale` на закоммиченные embedded-контейнеры: кэш evict'ит их, loadPlan/getCachedPlan
+  больше не выдают rolled-back memory как «fresh» поверх диска (divergence перестает
+  маскироваться). Но само состояние partial-new disk остаётся: после успешного rollback
+  следующий коммит того embedded затрёт его состоянием Rolled-back memory (+ последующих
+  мутаций) — last-writer-wins, без отката уже записанного файла.
+- **Действие:** при появлении требования строгой cross-file атомарности — two-phase
+  commit / journal (temp-manifest + replay) в applyEditBatch. Пока single-host сценарий
+  принимает best-effort семантику.

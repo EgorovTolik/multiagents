@@ -80,7 +80,7 @@ interface ServerConfig {
   providers?: Record<string, { url?: string; apiKey?: string }>;
   apiKeys?: Record<string, string>;
   maxUploadSizeMb?: number;
-  /** WP-B/C1: shared-token для WS (?token=*** и REST (X-Token); см. src/auth.ts. */
+  /** WP-B/C1: shared-token для WS (query-параметр token) и REST (заголовок X-Token); см. src/auth.ts. */
   authToken?: string;
   /** WP-R1b: allowlist origin'ов (защита от DNS-rebinding); секция auth.allowedOrigins либо корневая. */
   allowedOrigins?: unknown;
@@ -106,15 +106,21 @@ if (authResolution.fatalError) {
   logger.error(`FATAL: ${authResolution.fatalError}`);
   process.exit(1);
 }
-// WP-R1b (DNS-rebinding): allowlist origin'ов. Источник приоритетом: config.json
-// (auth.allowedOrigins или корневой allowedOrigins) → env MULTIAGENTS_ALLOWED_ORIGINS
-// (comma-separated; по образцу LOG_LEVEL). Пустой список = прежняя loopback-эвристика.
-const allowedOrigins = resolveAllowedOrigins(config, process.env.MULTIAGENTS_ALLOWED_ORIGINS);
-const authMode = { ...authResolution.mode, allowedOrigins };
+// WP-R1b (DNS-rebinding) + Wave S2 fail-closed: allowlist origin'ов. Источник — ПЕРВЫЙ
+// ЗАДАННЫЙ: config.json (auth.allowedOrigins → корневой allowedOrigins) → env
+// MULTIAGENTS_ALLOWED_ORIGINS (env consulted при пустом/битом конфиг-массиве).
+// Ничего не задано = прежняя loopback-эвристика; задан-but-битый = строгий
+// loopback-only режим (strictLoopback, D-S2) вместо тихого отката на эвристику.
+const originsResolution = resolveAllowedOrigins(config, process.env.MULTIAGENTS_ALLOWED_ORIGINS);
+const allowedOrigins = originsResolution.origins;
+const authMode = { ...authResolution.mode, allowedOrigins, strictLoopback: originsResolution.strictLoopback };
 if (allowedOrigins.length > 0) {
   logger.info(
     `Auth allowlist: строгая проверка Origin/Host (${allowedOrigins.join(", ")}) — DNS-rebinding закрыт`,
   );
+} else if (originsResolution.strictLoopback) {
+  // Loud warn уже сделан внутри resolveAllowedOrigins; здесь — контекст режима.
+  logger.info("Auth allowlist: fail-closed loopback-only режим (источник задан, но 0 распарсено)");
 }
 if (authMode.required) {
   logger.info("Auth WS/REST: включён (authToken из config.json; веб-клиент получает токен через /api/auth/bootstrap)");
@@ -225,11 +231,11 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json({ limit: "50mb" })); // JSON body parser (включая большие файлы)
-
 // WP-B/C1: Origin-check + X-Token для всех /api/* (bootstrap — своё исключение,
-// loopback-only). Монтируется ДО роутеров.
+// loopback-only). Монтируется ДО роутеров. R5: body-parser СНАРУЖИ auth — крупные
+// чужие body отклоняются auth'ом до парсинга (auth тело не читает: заголовки/query).
 app.use(createAuthMiddleware(authMode));
+app.use(express.json({ limit: "50mb" })); // JSON body parser (включая большие файлы)
 app.get(BOOTSTRAP_PATH, createBootstrapHandler(authMode));
 
 const CONFIG_PATH = path.join(root, "config.json");
@@ -273,7 +279,7 @@ server.on("upgrade", (req, socket, head) => {
     socket.destroy();
     return;
   }
-  // WP-B/C1: Origin-allowlist + токен в query (?token=*** — решение в чистой
+  // WP-B/C1: Origin-allowlist + токен в query-параметре token — решение в чистой
   // функции evaluateWsUpgrade (src/auth.ts), покрыта юнит-тестами.
   const decision = evaluateWsUpgrade(
     { origin: req.headers.origin, host: req.headers.host, url: req.url ?? "/" },

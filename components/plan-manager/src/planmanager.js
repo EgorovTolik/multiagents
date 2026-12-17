@@ -164,7 +164,11 @@ export class PlanManager {
    * возможный будущий шаг (см. отчёт WP-E).
    */
   async _isCacheStale(plan) {
-    if (!plan || !plan.filePath || !plan._diskSnapshot) return false;
+    if (!plan || !plan.filePath) return false;
+    // WP-S1 (#4): force-stale-метка после отката батча с partial commit —
+    // диск новее rolled-back памяти; кэш выбрасываем без stat.
+    if (plan._forceStale) return true;
+    if (!plan._diskSnapshot) return false;
     const cur = await this._statSnapshot(plan.filePath);
     return this._snapshotMismatch(plan._diskSnapshot, cur);
   }
@@ -176,7 +180,10 @@ export class PlanManager {
    * _isCacheStale (_snapshotMismatch).
    */
   _isCacheStaleSync(plan) {
-    if (!plan || !plan.filePath || !plan._diskSnapshot) return false;
+    if (!plan || !plan.filePath) return false;
+    // WP-S1 (#4): см. _isCacheStale — force-stale-метка partial-commit rollback'а.
+    if (plan._forceStale) return true;
+    if (!plan._diskSnapshot) return false;
     let cur = null;
     try {
       const st = fs.statSync(plan.filePath);

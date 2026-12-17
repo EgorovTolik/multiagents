@@ -9,10 +9,12 @@
  * Политика:
  * - схема только http/https; credentials в url (user:pass@) запрещены;
  * - порт (если указан) — 1..65535;
- * - loopback (localhost/127.0.0.1/::1) — РАЗРЕШЁН (eac-mac-ai живёт на localhost:44221);
+ * - loopback (localhost/127.0.0.1/::1) — РАЗРЕШЁН (eac-mac-ai живёт на localhost:44221),
+ *   в т.ч. v4-mapped формы ::ffff:127.x (hex и dotted — декодируются перед проверкой);
  * - заблокированы: private (10/8, 172.16/12, 192.168/16), link-local (169.254/16 —
  *   включая metadata 169.254.169.254), fc00::/7, fe80::/10, 0/8, multicast/reserved;
- *   публичные unicast-адреса — разрешены;
+ *   публичные unicast-адреса — разрешены; хвосты ::ffff:<tail> нормализуются (Wave S2
+ *   R2): leading-zero padding отбрасывается, неканоничные формы — блокируются;
  * - DNS: имя резолвится при валидации; url разрешён, только если ВСЕ resolved-адреса
  *   allowed (allowed = loopback ИЛИ non-blocked), т.е. любой один blocked-
  *   non-loopback адрес отклоняет url — re-review D2 (единое правило).
@@ -52,17 +54,51 @@ function parseIPv4(ip: string): [number, number, number, number] | null {
 }
 
 /**
- * WP-R1a (re-review): форма ::ffff:X:X (две 16-бит hex-группы, регистр любой) раскодируется
- * в dotted-quad. WHATWG URL нормализует [::ffff:169.254.169.254] → [::ffff:a9fe:a9fe],
- * поэтому dotted-regex её не ловит. Возвращает null, если строка не hex-mapped.
+ * Декодирование ::ffff:<tail> (v4-mapped IPv6) в dotted-quad — единая точка для
+ * block-ветки и loopback-проверки (Wave S2 R2/R3).
+ *
+ * Формы хвоста после `::ffff:` (1–4 hex-группы, регистр любой):
+ * - ровно 2 группы → канонические 4 байта: ::ffff:a9fe:a9fe = 169.254.169.254;
+ * - ведущие нулевые группы — padding нормализации, отбрасываются:
+ *   ::ffff:0:a9fe:a9fe ≡ ::ffff:0:0:a9fe:a9fe ≡ ::ffff:a9fe:a9fe (live-зонд обхода закрыт);
+ * - 1 группа → только младшие 16 бит: ::ffff:X = 0.0.0.X (естественно блокируется 0/8);
+ * - любая иная длина остатка (::ffff:1:a9fe:a9fe и т.п., лишние байты) →
+ *   неканоничная/suspicious форма: вызывающая сторона обязана fail-closed (блокировать).
+ * WHATWG URL нормализует [::ffff:169.254.169.254] → [::ffff:a9fe:a9fe], поэтому
+ * dotted-regex её не ловит; скобки опустимы (hostname вида [::ffff:X:X]).
  */
-function parseHexMappedIPv4(ip: string): [number, number, number, number] | null {
-  // допускаем оборачивающие скобки — hostname вида [::ffff:X:X] из URL
-  const m = /^\[?::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})\]?$/i.exec(ip);
-  if (!m) return null;
-  const g1 = parseInt(m[1], 16);
-  const g2 = parseInt(m[2], 16);
-  return [(g1 >> 8) & 0xff, g1 & 0xff, (g2 >> 8) & 0xff, g2 & 0xff];
+type MappedDecode =
+  | { kind: "none" }
+  | { kind: "suspicious" }
+  | { kind: "v4"; ip: string };
+
+function decodeMappedIPv4(rawIp: string): MappedDecode {
+  const ip = rawIp.toLowerCase().replace(/^\[|\]$/g, "");
+  // Dotted-хвост: ::ffff:a.b.c.d
+  const dotted = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(ip);
+  if (dotted) {
+    return parseIPv4(dotted[1]) ? { kind: "v4", ip: dotted[1] } : { kind: "suspicious" };
+  }
+  // Hex-хвост: 1–4 группы по 1–4 hex-цифры.
+  const m = /^::ffff:([0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)$/.exec(ip);
+  if (!m) return { kind: "none" };
+  const groups = m[1].split(":").map((g) => parseInt(g, 16));
+  let i = 0;
+  while (i < groups.length && groups[i] === 0) i += 1; // отбрасываем leading-zero padding
+  const rest = groups.slice(i);
+  if (rest.length === 2) {
+    const [g1, g2] = rest;
+    return {
+      kind: "v4",
+      ip: `${(g1 >> 8) & 0xff}.${g1 & 0xff}.${(g2 >> 8) & 0xff}.${g2 & 0xff}`,
+    };
+  }
+  if (rest.length === 1) {
+    // ::ffff:X — только младшие 16 бит → v4 0.0.0.X (заблокируется диапазоном 0/8).
+    return { kind: "v4", ip: `0.0.0.${rest[0]}` };
+  }
+  // Лишние/неканоничные байты — fail-closed.
+  return { kind: "suspicious" };
 }
 
 /** Блок-лист диапазонов для v4-адреса (общий для literal и декодированного ::ffff:X:X). */
@@ -92,16 +128,23 @@ export function isLoopbackIp(ip: string): boolean {
  * Разрешены только loopback и публичные unicast; всё остальное — блокируем.
  */
 export function isBlockedIp(ip: string): boolean {
-  // WP-R1a (re-review): две v4-mapped формы — dotted-quad (::ffff:a.b.c.d) и hex-группы
-  // (::ffff:X:X, нормализованная WHATWG URL) — обе раскодируются и проверяются как v4.
-  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip);
-  const hexMapped = mapped ? null : parseHexMappedIPv4(ip.toLowerCase());
-  const v4addr = mapped ? mapped[1] : ip;
-
-  const v4 = parseIPv4(v4addr) ?? hexMapped;
-  if (v4) {
+  // Wave S2 R2/R3: хвост ::ffff:<tail> ЛЮБОЙ каноничной длины декодируется в
+  // dotted-quad и проходит единый путь: loopback (127/8) разрешён, иначе блок-лист.
+  // ДескоДИРОВАННЫЙ v4 — та же семантика для hex- и dotted-mapped форм (dotted-regex
+  // раньше не покрывала ::ffff:0:a9fe:a9fe — live-обход закрыт; hex-mapped 127.x
+  // раньше ложно попадал в «blocked» — исправлено).
+  const dec = decodeMappedIPv4(ip);
+  if (dec.kind === "suspicious") return true; // неканоничная форма → fail-closed
+  if (dec.kind === "v4") {
+    const v4 = parseIPv4(dec.ip);
+    if (!v4) return true; // недостижимо при валидном decode — подстраховка
+    if (v4[0] === 127) return false; // mapped loopback — политика D2 (loopback allow)
     return blockedIPv4Range(v4);
   }
+
+  // Обычный v4-литерал — прежний путь блок-листа.
+  const directV4 = parseIPv4(ip);
+  if (directV4) return blockedIPv4Range(directV4);
 
   // IPv6
   const norm = ip.toLowerCase().replace(/^\[|\]$/g, "");
@@ -183,8 +226,16 @@ export async function validateProviderUrl(
   const v6ish = hostname.includes(":") || hostname.startsWith("[");
   if (v4 || v6ish) {
     const ip = v4 ? hostname : hostname.replace(/^\[|\]$/g, "");
-    if (isLoopbackIp(ip)) return { ok: true, url: rawUrl.trim() };
-    if (isBlockedIp(ip)) {
+    // Wave S2 R2/R3: ::ffff:<tail> декодируется ДО проверок; isLoopbackIp вызывается
+    // на ДЕСКОДИРОВАННОМ v4 — hex-mapped ::ffff:7f00:1 (127.0.0.1) законный loopback,
+    // а не «private» (политика D2: loopback allow). Неканоничные формы — fail-closed.
+    const dec = decodeMappedIPv4(ip);
+    if (dec.kind === "suspicious") {
+      return { ok: false, reason: `SSRF: адрес провайдера ${ip} — неканоничная форма ::ffff: (fail-closed)` };
+    }
+    const checkIp = dec.kind === "v4" ? dec.ip : ip;
+    if (isLoopbackIp(checkIp)) return { ok: true, url: rawUrl.trim() };
+    if (isBlockedIp(checkIp)) {
       return { ok: false, reason: `SSRF: адрес провайдера ${ip} — private/link-local/reserved` };
     }
     return { ok: true, url: rawUrl.trim() };
