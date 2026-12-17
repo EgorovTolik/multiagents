@@ -173,6 +173,17 @@ server tsc 0 · vitest 391/391 · eslint 0/0 · план-менеджер 78/78 
 
 ---
 
+## Браузерный финальный тест (R1–R4) — ✅ 0❌ / 6✅ / 3⚠️
+- ✅ Чекбоксы плана после R3c (persist + live-бейдж + select); бонус REST DELETE plans → план исчезает live (plan_updated), активная ссылка очищена
+- ✅ Field labels (#/agents, #/skills): ложные refreshTools/«+файл» устранены; single-control фокус сохранён
+- ✅ Тост «Скопировано» в главном чате (L6); ⚠️ mistakes-тост пропущен (дорогая подготовка данных; код-путь идентичен)
+- ✅ SimpleChat автоскролл: scrollTop держится на 0 при отправке из верха истории (L7)
+- ✅ Dirty-guard #/agents и #/skills: confirm/отмена/подтверждение корректны (L10); среда автоакцептит native confirm
+- ✅ LearningPage delete-session: один hash-переход, одна пара GET — без двойных загрузок (R2f)
+- ⚠️ Offline-send: браузер-имитация пропущена (эмуляция offline рвёт только новые запросы, established WS живёт); код-путь проверен (outbox/flush/тост)
+- ✅ Console: 0 JS-ошибок на всех роутах (единственная 502 — внешний мёртвый провайдер eac-mac-ai)
+- **Фикс по находке 2в:** HelpTip — button→span[role=button][tabindex] внутри label: клик по подписи больше не фокусит «?», а активирует настоящий input (доступность сохранена)
+
 ## Долги (осознанно отложить → `todo/deferred-observations.md`)
 - Стейт-машина статусов плана (большая фича)
 - L2 русскоязычный контракт парсинга systemMessageParser (документирован)

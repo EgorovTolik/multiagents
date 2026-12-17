@@ -13,10 +13,16 @@ const MARGIN = 8;
  * отображение поверх drawer'а (z-50 > z-40).
  *
  * Закрывается по клику вне области, по скроллу и ресайзу.
+ *
+ * Корень — span[role=button][tabindex], а НЕ <button>: внутри <label> (Field)
+ * button становился ПЕРВЫМ labelable-потомком, и клик по подписи фокусил
+ * «?», а не input поля (браузерный финальный тест, находка 2в). span не
+ * labelable → label активирует настоящий контрол; доступность сохранена
+ * (role/tabindex + Enter/Space).
  */
 export function HelpTip({ text }: { text: string }) {
   const [open, setOpen] = useState(false);
-  const btnRef = useRef<HTMLButtonElement>(null);
+  const btnRef = useRef<HTMLSpanElement>(null);
   const tipRef = useRef<HTMLSpanElement>(null);
   const [pos, setPos] = useState<{
     x: number;
@@ -62,18 +68,27 @@ export function HelpTip({ text }: { text: string }) {
 
   return (
     <>
-      <button
+      <span
         ref={btnRef}
-        type="button"
+        role="button"
+        tabIndex={0}
+        aria-label="Подсказка"
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
           setOpen(!open);
         }}
-        className="ml-2 inline-flex h-4 w-4 items-center justify-center rounded-full border border-slate-600 text-[10px] text-slate-500 hover:border-indigo-400 hover:text-indigo-300"
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            e.stopPropagation();
+            setOpen(!open);
+          }
+        }}
+        className="ml-2 inline-flex h-4 w-4 cursor-pointer select-none items-center justify-center rounded-full border border-slate-600 text-[10px] text-slate-500 hover:border-indigo-400 hover:text-indigo-300"
       >
         ?
-      </button>
+      </span>
       {open &&
         pos &&
         createPortal(
