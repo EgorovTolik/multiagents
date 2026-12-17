@@ -3,7 +3,8 @@
   "private": true,
   "workspaces": [
     "server",
-    "web"
+    "web",
+    "components/plan-manager"
   ],
   "scripts": {
     "dev": "concurrently -n server,web -c blue,green \"npm run dev -w server\" \"npm run dev -w web\"",

@@ -15,6 +15,7 @@
   },
   "dependencies": {
     "@earendil-works/pi-coding-agent": "^1.10.0",
+    "@multiagents/plan-manager": "*",
     "archiver": "^8.0.0",
     "express": "^4.21.0",
     "typebox": "^1.1.38",

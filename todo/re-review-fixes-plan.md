@@ -156,18 +156,20 @@ server tsc 0 · vitest 391/391 · eslint 0/0 · план-менеджер 78/78 
 
 ## Wave R4 — CI / гигиена / docs
 
-### WP-R4a · CI 🟡
+### WP-R4a · CI 🟡 — ✅ ЗАВЕРШЁН
 - server-job: + `eslint src/` (rerun #18); permissions block (contents: read) + concurrency cancel-in-progress (#21)
 - `.gitleaks.toml` (baseline-правила проекта: примеры ключей в тестах/доках) + джоба `gitleaks detect` в CI; решение по fail-open хука (оставить fail-open локально, но CI детектит жёстко) (#20/N12)
 - plan-manager зависимость server по D6
 - run.sh: ротация логов вычищает stale .5 если промежуточных ротаций не было (#22)
 - Зона: `.github/workflows/ci.yml`, `.githooks/`, `.gitleaks.toml`, `run.sh`, package.json'ы
+**Итог:** lint в server-job ✓; permissions+concurrency ✓; gitleaks-джоба на pinned-бинаре 8.30.1 с диапазоном от `8b88bba` (до-бейзлайновая история — процессная зачистка Wave 0; 2 findings в историческом config.json уйдут с ротацией/зачисткой); workspaces-резолв plan-manager проверен fresh-copy `npm ci` (446/446 без link-шага); #39 accept (cross-workspace импорт web/src/api.ts в серверном тесте — комментарий в ci.yml); ротация run.sh через перенумерацию (5 тест-сценариев) + живой перезапуск PID 10554 + WS-смоук ✓
 
-### WP-R4b · Docs 🔷
+### WP-R4b · Docs 🔷 — ✅ ЗАВЕРШЁН
 - README: раздел «Безопасность» — токен в ?token=*** WS-URL, SSRF-limitations (pin-resolved-IP out of scope), auth-mode матрица
 - README parity: «То же самое гоняет ci.yml» — только после #18
 - system/00 vs 01 cross-reference примечание (#43); contexts/*/tasks runtime-артефакты со старым handoff_file (#23) — data-note в долгах
 - Зона: `README.md`, `docs/**` (локально), `todo/deferred-observations.md`
+**Итог:** README parity-фраза обновлена (4 джобы incl. gitleaks); раздел Безопасности сверен с api.ts; #43 — абсолютных путей уже нет (grep пуст) → data-note; #23 (~102 runtime-файла со старым handoff_file) и #43 → deferred-observations; AGENTS.md актуализирован под workspaces
 
 ---
 

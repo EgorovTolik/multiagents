@@ -93,7 +93,7 @@ multiagents/
 │       └── ...              #   Рабочие файлы агентов
 ├── previews/                # Превью файлов для UI (вне контекстов)
 ├── components/
-│   └── plan-manager/        # Компонент планирования (@multiagents/plan-manager, npm-link в server)
+│   └── plan-manager/        # Компонент планирования (@multiagents/plan-manager — npm-workspace, линкуется в server)
 ├── server/
 │   └── src/
 │       ├── index.ts         # Express + WS сервер
@@ -314,7 +314,7 @@ npm run lint        # eslint: server + web
 npm test            # vitest: server + компоненты plan-manager
 ```
 
-То же самое гоняет `.github/workflows/ci.yml` (GitHub Actions, job'ы server / plan-manager / web).
+То же самое гоняет `.github/workflows/ci.yml` (GitHub Actions, job'ы server / plan-manager / web / gitleaks).
 
 ### Pre-commit хук секретов (gitleaks)
 
@@ -324,6 +324,13 @@ npm test            # vitest: server + компоненты plan-manager
 npm run setup-hooks    # = git config core.hooksPath .githooks
 brew install gitleaks  # если ещё не установлен (иначе хук предупредит и пропустит)
 ```
+
+Локальный хук **fail-open**: без установленного бинаря gitleaks он предупреждает и
+пропускает commit (намеренно — не блокировать разработчиков без gitleaks). Жёсткий
+паритет обеспечивает CI-джоба `gitleaks` (`.github/workflows/ci.yml`): pinned-бинарь,
+скан истории от бейзлайна коммита `8b88bba` (untrack корневого config.json) до HEAD
+с exit-code 1 — находки красят пайплайн. Конфиг правил — `.gitleaks.toml`
+(extend default + allowlist только при подтверждённых ложных срабатываниях).
 
 ### Продакшен
 
