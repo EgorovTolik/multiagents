@@ -1,6 +1,6 @@
 import { Router } from "express";
 import type { AgentRunner } from "../runner";
-import { toErrorObject } from "../error-types";
+import { apiErrorMiddleware, sendError } from "../api-error";
 
 export function createToolsRouter(runner: AgentRunner) {
   const router = Router();
@@ -11,8 +11,8 @@ export function createToolsRouter(runner: AgentRunner) {
       const groups = await runner.listPiTools();
       res.json({ groups, fetchedAt: runner.piToolsFetchedAtValue });
     } catch (e) {
-      const err = toErrorObject(e);
-      res.status(500).json(err);
+      // WP-D/M3: единый формат + internals только в лог
+      sendError(res, e, _req);
     }
   });
 
@@ -22,10 +22,12 @@ export function createToolsRouter(runner: AgentRunner) {
       const groups = await runner.listPiTools(true);
       res.json({ groups, fetchedAt: runner.piToolsFetchedAtValue });
     } catch (e) {
-      const err = toErrorObject(e);
-      res.status(500).json(err);
+      sendError(res, e, _req);
     }
   });
+
+  // WP-D: хвостовой страж роутера
+  router.use(apiErrorMiddleware);
 
   return router;
 }

@@ -6,6 +6,7 @@ import type { AgentRegistry } from "../registry";
 import { validateParam } from "../utils";
 import { isValidCtxId } from "../context-store";
 import { notFoundError, validationError, conflictError } from "../error-types";
+import { apiErrorMiddleware, sendError } from "../api-error";
 import { createLogger } from "../logger";
 import type { ServerToClientMessage } from "../ws-types";
 
@@ -129,28 +130,38 @@ export function createTrainingRouter(store: ContextStore, runner: AgentRunner, r
     try {
       logger.debug(`complete: сессия ${sessionId}, trainingAgentId=${ctx.trainingAgentId}`);
       ctx.completed = true;
+      // Shape ContextMeta.updatedAt — Date (context-store.ts), не number:
+      // сериализация даёт ISO-строку, тип совпадает.
       ctx.updatedAt = new Date();
       store.save(ctx);
       logger.debug(`complete: сессия ${sessionId} сохранена`);
     } catch (e) {
-      logger.error(`complete: ошибка сохранения сессии ${sessionId}:`, e);
+      // WP-D/M1: раньше ошибка глоталась и клиент получал {ok:true}.
+      // Прокидываем: internals в лог, клиенту — ErrorObject.
+      sendError(res, e, req);
+      return;
     }
 
     res.json({ ok: true });
   });
 
   // Удалить сессию обучения
-  router.delete("/api/training/sessions/:sessionId", (req, res) => {
+  router.delete("/api/training/sessions/:sessionId", async (req, res) => {
     const sessionId = String(req.params.sessionId ?? "");
     const ctx = requireTrainingSession(sessionId, store, res);
     if (!ctx) return;
 
-    runner.abort(sessionId);
-    runner.disposeContext(sessionId);
-    store.deleteTraining(sessionId);
-    broadcast({ type: "context_deleted", ctxId: sessionId });
-
-    res.json({ ok: true });
+    try {
+      runner.abort(sessionId);
+      // WP-D (паттерн WP-C/M4): дожидаемся dispose сессий ПЕРЕД удалением,
+      // иначе in-flight стрим мог бы пересоздать файлы удалённой сессии.
+      await runner.disposeContext(sessionId);
+      store.deleteTraining(sessionId);
+      broadcast({ type: "context_deleted", ctxId: sessionId });
+      res.json({ ok: true });
+    } catch (e) {
+      sendError(res, e, req);
+    }
   });
 
   // Переименовать сессию обучения
@@ -185,6 +196,9 @@ export function createTrainingRouter(store: ContextStore, runner: AgentRunner, r
 
     res.json({ ok: true, id: sessionId, name: ctx.name });
   });
+
+  // WP-D: хвостовой страж — sync-throw роутеров даёт JSON вместо HTML-500
+  router.use(apiErrorMiddleware);
 
   return router;
 }

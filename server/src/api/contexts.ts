@@ -2,6 +2,7 @@ import { Router } from "express";
 import type { ContextStore } from "../context-store";
 import { isValidCtxId } from "../context-store";
 import { notFoundError, validationError } from "../error-types";
+import { apiErrorMiddleware, sendError } from "../api-error";
 
 export function createContextsRouter(store: ContextStore) {
   const router = Router();
@@ -30,16 +31,21 @@ export function createContextsRouter(store: ContextStore) {
     }
     const ctx = store.get(id);
     if (!ctx) {
-      res.status(404).json({ error: "Context not found" });
+      // WP-D: единый формат ErrorObject (было { error: "Context not found" })
+      res.status(404).json(notFoundError("Контекст не найден"));
       return;
     }
     try {
       const msgs = store.readMessages(ctx.id);
       res.json({ messages: msgs });
     } catch (e) {
-      res.status(500).json({ error: String(e) });
+      // WP-D/M3: String(e) утекал internals — sendError логирует серверно
+      sendError(res, e, req);
     }
   });
+
+  // WP-D: хвостовой страж роутера
+  router.use(apiErrorMiddleware);
 
   return router;
 }

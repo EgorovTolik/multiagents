@@ -153,3 +153,80 @@ describe('PUT /api/training/sessions/:sessionId/rename — строгая вал
     expect(res.status).toBe(400);
   });
 });
+// ─── WP-D/M1: complete прокидывает ошибку клиенту ───────────────────────────
+describe('WP-D: POST /api/training/sessions/:id/complete — ошибка видна клиенту', () => {
+  it('save бросает → 500 ErrorObject (раньше глоталось и отвечалось {ok:true})', async () => {
+    const trainings = [
+      { id: 'aabbccdd', name: 'Сессия', createdAt: 100, trainingAgentId: 'flow-manager' },
+    ];
+    const storeWithFailingSave = {
+      ...makeStoreStub(trainings as TrainingMeta[]),
+      save: () => {
+        throw new Error('/private/secret/path EACCES');
+      },
+    } as unknown as ContextStore & { trainings: Map<string, TrainingMeta> };
+
+    const app = express();
+    app.use(express.json());
+    const completeRunnerStub = {
+      getActives: () => [],
+      abort: () => {},
+      disposeContext: async () => {},
+    } as unknown as AgentRunner;
+    app.use(createTrainingRouter(storeWithFailingSave, completeRunnerStub, makeRegistryStub(), () => {}));
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/training/sessions/aabbccdd/complete`, { method: 'POST' });
+      expect(res.status).toBe(500);
+      const body = await res.json();
+      expect(body.code).toBe('INTERNAL_ERROR');
+      // WP-D/M3: internals (путь) не утекают клиенту
+      expect(JSON.stringify(body)).not.toContain('/private/secret');
+      expect(res.headers.get('content-type') ?? '').toContain('application/json');
+    } finally {
+      server.close();
+    }
+  });
+});
+
+// ─── WP-D: deleteTraining — await disposeContext ПЕРЕД удалением (паттерн WP-C/M4) ──
+describe('WP-D: DELETE /api/training/sessions/:id — порядок dispose → delete', () => {
+  it('store.deleteTraining вызывается только после резолва disposeContext', async () => {
+    const order: string[] = [];
+    const trainings = [{ id: 'aabbccdd', name: 'Сессия', createdAt: 100, trainingAgentId: 'flow-manager' }];
+    const storeStubLocal = makeStoreStub(trainings as TrainingMeta[]);
+    const patchedStore = {
+      ...storeStubLocal,
+      deleteTraining: (id: string) => {
+        order.push('deleteTraining');
+        storeStubLocal.trainings.delete(id);
+      },
+    };
+    const runnerStubLocal = {
+      getActives: () => [],
+      abort: () => {},
+      disposeContext: async () => {
+        await new Promise((r) => setTimeout(r, 5));
+        order.push('disposeContext');
+      },
+    } as unknown as AgentRunner;
+
+    const app = express();
+    app.use(express.json());
+    app.use(createTrainingRouter(patchedStore as unknown as ContextStore, runnerStubLocal, makeRegistryStub(), () => {}));
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/training/sessions/aabbccdd`, { method: 'DELETE' });
+      expect(res.status).toBe(200);
+      expect(order).toEqual(['disposeContext', 'deleteTraining']);
+    } finally {
+      server.close();
+    }
+  });
+});

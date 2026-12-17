@@ -3,7 +3,8 @@ import path from "path";
 import fs from "fs";
 import type { AgentRegistry } from "../registry";
 import { readJson, readMarkdownDir, syncMarkdownDir } from "../utils";
-import { notFoundError, internalError } from "../error-types";
+import { notFoundError } from "../error-types";
+import { apiErrorMiddleware, sendError } from "../api-error";
 import type { ServerToClientMessage } from "../ws-types";
 
 interface UpdateAgentBody {
@@ -109,11 +110,14 @@ export function createAgentsRouter(registry: AgentRegistry, agentsDir: string, b
       res.json({ ok: true });
     } catch (e) {
       // WP-A: синхронный fs-throw раньше давал HTML 500 от Express-default —
-      // отдаём нормализованный JSON (у ошибок Node .message не сериализуется).
-      const message = e instanceof Error ? e.message : String(e);
-      res.status(500).json(internalError(`Не удалось обновить агента: ${message}`));
+      // отдаём нормализованный JSON; WP-D: internals только в лог, клиенту
+      // generic+code (без утечки путей/stack).
+      sendError(res, e, req);
     }
   });
+
+  // WP-D: хвостовой страж роутера
+  router.use(apiErrorMiddleware);
 
   return router;
 }

@@ -4,6 +4,7 @@ import fs from "fs";
 import type { ContextStore } from "../context-store";
 import { isValidCtxId } from "../context-store";
 import { notFoundError, validationError } from "../error-types";
+import { apiErrorMiddleware } from "../api-error";
 
 interface FilesQuery {
   ctx?: string;
@@ -41,6 +42,20 @@ export function createFilesRouter(store: ContextStore, root: string, contextsDir
     }
 
     if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
+      res.status(404).json(notFoundError("Файл не найден"));
+      return;
+    }
+
+    // WP-D/H2: строковый префикс-чек пропускает симлинк внутри контекста,
+    // указывающий наружу. Сравниваем реальное-положение обеих сторон.
+    try {
+      const realCtxDir = fs.realpathSync(ctxDir);
+      const realFull = fs.realpathSync(full);
+      if (realFull !== realCtxDir && !realFull.startsWith(realCtxDir + path.sep)) {
+        res.status(404).json(notFoundError("Файл не найден"));
+        return;
+      }
+    } catch {
       res.status(404).json(notFoundError("Файл не найден"));
       return;
     }
@@ -97,25 +112,54 @@ export function createFilesRouter(store: ContextStore, root: string, contextsDir
   // Превью изображений
   router.get("/api/previews/:name", (req, res) => {
     const name = String(req.params.name ?? "");
-    if (!name || name.includes("..") || name.includes("/")) {
+    // WP-D: `\` — separator и на Windows/в URL-декоде; блокируем вместе с / и ..
+    if (!name || name.includes("..") || name.includes("/") || name.includes("\\")) {
       res.status(400).json(validationError("bad file name"));
       return;
     }
 
     const full = path.join(PREVIEWS_DIR, name);
-    if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
+
+    // WP-D/H2: realpath-guard — симлинк внутри PREVIEWS_DIR может указывать
+    // наружу; сверяем реальное положение с реальным PREVIEWS_DIR.
+    let realPrevDir: string;
+    try {
+      realPrevDir = fs.realpathSync(PREVIEWS_DIR);
+    } catch {
+      res.status(404).json(notFoundError("Файл превью не найден"));
+      return;
+    }
+    try {
+      const realFull = fs.realpathSync(full);
+      if (!fs.statSync(realFull).isFile() || !realFull.startsWith(realPrevDir + path.sep)) {
+        res.status(404).json(notFoundError("Файл превью не найден"));
+        return;
+      }
+    } catch {
       res.status(404).json(notFoundError("Файл превью не найден"));
       return;
     }
 
+    // WP-D/H2 (stored XSS): SVG — документ, способный нести <script>/event-
+    // handlers; inline-отдача на том же origin = XSS. Выбран attachment
+    // (безопаснее CSP: гарантированно исключает inline-рендер при любом
+    // баге заголовков); raster остаётся inline для превью в чате.
+    // Defense-in-depth: nosniff + CSP default-src 'none' тоже ставим.
     const ext = path.extname(name).toLowerCase();
-    const imageExts = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"];
-    if (!imageExts.includes(ext)) {
-      res.setHeader("Content-Disposition", `attachment; filename="${name}"`);
+    const imageExts = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"];
+    if (ext === ".svg") {
+      res.setHeader("Content-Disposition", `attachment; filename="${name.replace(/"/g, "")}"`);
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader("Content-Security-Policy", "default-src 'none'");
+    } else if (!imageExts.includes(ext)) {
+      res.setHeader("Content-Disposition", `attachment; filename="${name.replace(/"/g, "")}"`);
     }
 
     res.sendFile(full);
   });
+
+  // WP-D: хвостовой страж — sync-throw роутеров даёт JSON вместо HTML-500
+  router.use(apiErrorMiddleware);
 
   return router;
 }

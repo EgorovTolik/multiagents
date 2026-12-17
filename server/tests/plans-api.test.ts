@@ -22,6 +22,8 @@ let rootDir: string;
 let planService: PlanService;
 let storeStub: ReturnType<typeof makeStoreStub>;
 let handle: { server: Server; baseUrl: string };
+/** WP-D: собранные WS-события роутера планов (мок broadcast). */
+let wsEvents: Array<{ type: string; ctxId?: string; planId?: string }>;
 
 // Стек контекстов для стаба store: validCtx всегда «существует»
 function makeStoreStub() {
@@ -42,7 +44,8 @@ async function startTestApp(): Promise<{ server: Server; baseUrl: string }> {
 
   const app = express();
   app.use(express.json());
-  app.use(createPlansRouter(runnerStub));
+  // WP-D: роутер планов получает broadcast (second arg) — пишем в wsEvents
+  app.use(createPlansRouter(runnerStub, (msg) => wsEvents.push(msg as never)));
 
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -54,6 +57,7 @@ beforeEach(async () => {
   rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'plans-api-test-'));
   planService = new PlanService({ contextsRoot: rootDir });
   storeStub = makeStoreStub();
+  wsEvents = [];
   handle = await startTestApp();
 });
 
@@ -205,8 +209,10 @@ describe('WP-A: валидация planId / IDOR через %2F', () => {
       `${handle.baseUrl}/api/plans/${encodeURIComponent('../otherctx/plans/x')}?ctxId=${VALID_CTX}`,
     );
     expect(res.status).toBe(400);
+    // WP-D: единый формат ошибок — ErrorObject {code, message}
     const body = await res.json();
-    expect(body.error).toMatch(/ID плана/);
+    expect(body.code).toBe('VALIDATION_ERROR');
+    expect(body.message).toMatch(/ID плана/);
   });
 
   it('400 на planId не-UUID формата', async () => {
@@ -238,5 +244,183 @@ describe('WP-A: валидация planId / IDOR через %2F', () => {
       { method: 'PUT' },
     );
     expect(res.status).toBe(400);
+  });
+});
+
+// ─── WP-D: PUT /api/plans/:planId — реальный endpoint влияния пользователя ──
+describe('WP-D: PUT /api/plans/:planId — мутации через делегаты PlanService', () => {
+  function put(planId: string, body: unknown) {
+    return fetch(`${handle.baseUrl}/api/plans/${planId}?ctxId=${VALID_CTX}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  }
+
+  it('404 для несуществующего плана (валидный UUID)', async () => {
+    const res = await put(randomUUID(), { title: 'X' });
+    expect(res.status).toBe(404);
+    const body = await res.json();
+    expect(body.code).toBe('NOT_FOUND');
+  });
+
+  it('400 на пустое тело (no-op не считается успехом)', async () => {
+    const plan = await planService.createPlan(VALID_CTX, { title: 'П', createdBy: 'u' });
+    const res = await put(plan.id, {});
+    expect(res.status).toBe(400);
+    const body = await res.json();
+    expect(body.code).toBe('VALIDATION_ERROR');
+  });
+
+  it('обновляет title и персистит на диск + broadcast plan_updated', async () => {
+    const plan = await planService.createPlan(VALID_CTX, { title: 'Старое', createdBy: 'u' });
+    wsEvents.length = 0;
+
+    const res = await put(plan.id, { title: 'Новое имя' });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.ok).toBe(true);
+    expect(body.plan.title).toBe('Новое имя');
+
+    // Broadcast через тот же механизм, что и тулы планирования
+    expect(wsEvents).toContainEqual({ type: 'plan_updated', ctxId: VALID_CTX, planId: plan.id });
+
+    // Персистенс: перечитываем план с диска
+    const reread = await fetch(`${handle.baseUrl}/api/plans/${plan.id}?ctxId=${VALID_CTX}`);
+    expect((await reread.json()).title).toBe('Новое имя');
+  });
+
+  it('statusUpdates меняет статус шага (setStepStatus) и виден после перезагрузки', async () => {
+    const plan = await planService.createPlan(VALID_CTX, { title: 'П', createdBy: 'u' });
+    const step = await planService.addStep(plan, 'Шаг A');
+
+    const res = await put(plan.id, { statusUpdates: [{ stepId: step.id, status: 'done' }] });
+    expect(res.status).toBe(200);
+    expect(res.json ? true : true).toBe(true);
+
+    const fresh = await planService.loadPlan(VALID_CTX, plan.id);
+    const detailed = await fresh!.detailed();
+    expect(detailed.steps[0].status).toBe('done');
+  });
+
+  it('addStep добавляет шаг и возвращает addedStepId', async () => {
+    const plan = await planService.createPlan(VALID_CTX, { title: 'П', createdBy: 'u' });
+    await planService.addStep(plan, 'A');
+
+    const res = await put(plan.id, { addStep: { task: 'B' } });
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.addedStepId).toBeTruthy();
+    expect(body.plan.steps).toHaveLength(2);
+  });
+
+  it('removeStep удаляет шаги (string и массив)', async () => {
+    const plan = await planService.createPlan(VALID_CTX, { title: 'П', createdBy: 'u' });
+    const s1 = await planService.addStep(plan, 'A');
+    const s2 = await planService.addStep(plan, 'B');
+
+    const res1 = await put(plan.id, { removeStep: s1.id });
+    expect(res1.status).toBe(200);
+    expect((await res1.json()).plan.steps.map((s: any) => s.id)).toEqual([s2.id]);
+
+    const res2 = await put(plan.id, { removeStep: [s2.id] });
+    expect(res2.status).toBe(200);
+    expect((await res2.json()).plan.steps).toHaveLength(0);
+  });
+
+  it('400 на невалидный статус в statusUpdates', async () => {
+    const plan = await planService.createPlan(VALID_CTX, { title: 'П', createdBy: 'u' });
+    const step = await planService.addStep(plan, 'A');
+
+    const res = await put(plan.id, { statusUpdates: [{ stepId: step.id, status: 'weird' }] });
+    expect(res.status).toBe(400);
+    // Ничего не мутировано (валидация до мутаций)
+    const fresh = await planService.loadPlan(VALID_CTX, plan.id);
+    expect((await fresh!.detailed()).steps[0].status).toBe('pending');
+  });
+
+  it('404 на неизвестный stepId в statusUpdates — частичной мутации нет', async () => {
+    const plan = await planService.createPlan(VALID_CTX, { title: 'П', createdBy: 'u' });
+    const s1 = await planService.addStep(plan, 'A');
+
+    // Первый элемент валиден, второй — чужой шаг: апдейт целиком отклонён
+    const res = await put(plan.id, {
+      title: 'Должно ли быть?',
+      statusUpdates: [
+        { stepId: s1.id, status: 'done' },
+        { stepId: randomUUID(), status: 'done' },
+      ],
+    });
+    expect(res.status).toBe(404);
+    const fresh = await planService.loadPlan(VALID_CTX, plan.id);
+    const detailed = await fresh!.detailed();
+    expect(detailed.title).toBe('П');
+    expect(detailed.steps[0].status).toBe('pending');
+  });
+
+  it('400 на traversal stepId', async () => {
+    const plan = await planService.createPlan(VALID_CTX, { title: 'П', createdBy: 'u' });
+    const res = await put(plan.id, { statusUpdates: [{ stepId: '../../etc', status: 'done' }] });
+    expect(res.status).toBe(400);
+  });
+});
+
+// ─── WP-D: POST статуса шага — клиентский путь для чекбоксов PlanEditorModal ──
+describe('WP-D: POST /api/contexts/:ctxId/plans/:planId/steps/:stepId/status', () => {
+  function postStatus(ctxId: string, planId: string, stepId: string, body: unknown) {
+    return fetch(
+      `${handle.baseUrl}/api/contexts/${encodeURIComponent(ctxId)}/plans/${encodeURIComponent(planId)}/steps/${encodeURIComponent(stepId)}/status`,
+      { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
+    );
+  }
+
+  it('валидный статус → 200, шаг обновлён, broadcast plan_updated', async () => {
+    const plan = await planService.createPlan(VALID_CTX, { title: 'П', createdBy: 'u' });
+    const step = await planService.addStep(plan, 'A');
+    wsEvents.length = 0;
+
+    const res = await postStatus(VALID_CTX, plan.id, step.id, { status: 'in_progress' });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, stepId: step.id, status: 'in_progress' });
+    expect(wsEvents).toContainEqual({ type: 'plan_updated', ctxId: VALID_CTX, planId: plan.id });
+
+    const fresh = await planService.loadPlan(VALID_CTX, plan.id);
+    expect((await fresh!.detailed()).steps[0].status).toBe('in_progress');
+  });
+
+  it('невалидный статус → 400 (allowlist)', async () => {
+    const plan = await planService.createPlan(VALID_CTX, { title: 'П', createdBy: 'u' });
+    const step = await planService.addStep(plan, 'A');
+    for (const bad of ['weird', 'DONE', '', null, 42]) {
+      const res = await postStatus(VALID_CTX, plan.id, step.id, { status: bad });
+      expect(res.status).toBe(400);
+    }
+  });
+
+  it('чужой planId (UUID другого контекста) → 404, чужой план не мутирован', async () => {
+    const otherCtx = '11223344';
+    storeStub.metas.set(otherCtx, {});
+    const victimPlan = await planService.createPlan(otherCtx, { title: 'Жертва', createdBy: 'u' });
+    const victimStep = await planService.addStep(victimPlan, 'A');
+
+    // Атакующий знает UUID чужого плана/шага — но ctxId свой
+    const res = await postStatus(VALID_CTX, victimPlan.id, victimStep.id, { status: 'done' });
+    expect(res.status).toBe(404);
+
+    // Контракт: план жертвы в своём контексте читаем легитимно и не тронут
+    const victim = await planService.loadPlan(otherCtx, victimPlan.id);
+    expect((await victim!.detailed()).steps[0].status).toBe('pending');
+  });
+
+  it('несуществующий шаг → 404', async () => {
+    const plan = await planService.createPlan(VALID_CTX, { title: 'П', createdBy: 'u' });
+    const res = await postStatus(VALID_CTX, plan.id, randomUUID(), { status: 'done' });
+    expect(res.status).toBe(404);
+  });
+
+  it('битый ctxId / planId → 400', async () => {
+    const plan = await planService.createPlan(VALID_CTX, { title: 'П', createdBy: 'u' });
+    expect((await postStatus('../evil', plan.id, 'x', { status: 'done' })).status).toBe(400);
+    expect((await postStatus(VALID_CTX, 'not-a-uuid', 'x', { status: 'done' })).status).toBe(400);
   });
 });

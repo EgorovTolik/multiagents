@@ -1,6 +1,7 @@
 import { Router } from "express";
 import type { SkillRegistry } from "../skill-registry";
-import { notFoundError, validationError, toErrorObject } from "../error-types";
+import { notFoundError, validationError } from "../error-types";
+import { apiErrorMiddleware, sendError } from "../api-error";
 import type { ServerToClientMessage } from "../ws-types";
 
 interface SkillBody {
@@ -26,8 +27,7 @@ export function createSkillsRouter(skillRegistry: SkillRegistry, broadcast: (msg
       sk = skillRegistry.get(String(req.params.id ?? ""));
     } catch (e) {
       // WP-A: невалидный id (traversal и т.п.) — 400, а не HTML 500 от Express
-      const err = toErrorObject(e);
-      res.status(err.code === "VALIDATION_ERROR" ? 400 : 500).json(err);
+      sendError(res, e, req);
       return;
     }
     if (!sk) {
@@ -55,8 +55,7 @@ export function createSkillsRouter(skillRegistry: SkillRegistry, broadcast: (msg
       broadcast({ type: "skills", skills: skillRegistry.list() });
       res.json(sk);
     } catch (e) {
-      const err = toErrorObject(e);
-      res.status(err.code === "VALIDATION_ERROR" ? 400 : 500).json(err);
+      sendError(res, e, req);
     }
   });
 
@@ -84,8 +83,7 @@ export function createSkillsRouter(skillRegistry: SkillRegistry, broadcast: (msg
       broadcast({ type: "skills", skills: skillRegistry.list() });
       res.json(skillRegistry.get(id));
     } catch (e) {
-      const err = toErrorObject(e);
-      res.status(err.code === "VALIDATION_ERROR" ? 400 : 500).json(err);
+      sendError(res, e, req);
     }
   });
 
@@ -102,10 +100,12 @@ export function createSkillsRouter(skillRegistry: SkillRegistry, broadcast: (msg
       broadcast({ type: "skills", skills: skillRegistry.list() });
       res.json({ ok: true });
     } catch (e) {
-      const err = toErrorObject(e);
-      res.status(err.code === "VALIDATION_ERROR" ? 400 : 500).json(err);
+      sendError(res, e, req);
     }
   });
+
+  // WP-D: хвостовой страж роутера
+  router.use(apiErrorMiddleware);
 
   return router;
 }
