@@ -14,6 +14,7 @@ import { readJson } from "./utils";
 import { resolveBindHost } from "./bind-host";
 import {
   resolveAuthMode,
+  resolveAllowedOrigins,
   createAuthMiddleware,
   createBootstrapHandler,
   evaluateWsUpgrade,
@@ -47,6 +48,10 @@ interface ServerConfig {
   maxUploadSizeMb?: number;
   /** WP-B/C1: shared-token для WS (?token=*** и REST (X-Token); см. src/auth.ts. */
   authToken?: string;
+  /** WP-R1b: allowlist origin'ов (защита от DNS-rebinding); секция auth.allowedOrigins либо корневая. */
+  allowedOrigins?: unknown;
+  /** WP-R1b: секция auth-конфига (allowedOrigins); authToken остаётся корневым. */
+  auth?: { allowedOrigins?: unknown };
 }
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -67,7 +72,16 @@ if (authResolution.fatalError) {
   logger.error(`FATAL: ${authResolution.fatalError}`);
   process.exit(1);
 }
-const authMode = authResolution.mode;
+// WP-R1b (DNS-rebinding): allowlist origin'ов. Источник приоритетом: config.json
+// (auth.allowedOrigins или корневой allowedOrigins) → env MULTIAGENTS_ALLOWED_ORIGINS
+// (comma-separated; по образцу LOG_LEVEL). Пустой список = прежняя loopback-эвристика.
+const allowedOrigins = resolveAllowedOrigins(config, process.env.MULTIAGENTS_ALLOWED_ORIGINS);
+const authMode = { ...authResolution.mode, allowedOrigins };
+if (allowedOrigins.length > 0) {
+  logger.info(
+    `Auth allowlist: строгая проверка Origin/Host (${allowedOrigins.join(", ")}) — DNS-rebinding закрыт`,
+  );
+}
 if (authMode.required) {
   logger.info("Auth WS/REST: включён (authToken из config.json; веб-клиент получает токен через /api/auth/bootstrap)");
 }

@@ -237,6 +237,50 @@ multiagents/
 
 Системный промпт агента. Глобальные файлы из `system/*.md` добавляются автоматически (алфавитный порядок).
 
+## Безопасность
+
+Сервер — powerful control surface (WS/REST запускают pi-агентов с тулами `bash`/`write`),
+поэтому auth-слой (см. `server/src/auth.ts`) различает три режима:
+
+1. **Нет `authToken` + bind на loopback** (`host` = `127.0.0.1`/`localhost`/`::1`, дефолт) —
+   auth выключен, работает только Origin-check (Origin отсутствует — curl/скрипты — допустим).
+2. **`authToken` задан** — токен обязателен везде: WS `?token=*** REST `X-Token`.
+   Веб-клиент получает токен через `GET /api/auth/bootstrap` (loopback-only).
+3. **Bind ≠ loopback без токена** — fail-fast при старте: добавьте `"authToken"` в
+   `config.json` (минимум 32 символа) или привяжитесь явно к `127.0.0.1`.
+
+### `allowedOrigins` — защита от DNS-rebinding
+
+Origin-check по умолчанию эвристический: разрешены loopback-origin'ы и origin, равный
+`http(s)://<Host>` сервера. Эвристика фальсифицируема при **DNS-rebinding**: страница
+`attacker.com`, зарезолвившаяся в `127.0.0.1`, шлёт `Origin: http://attacker.com` при
+`Host: attacker.com:3000` — совпадение есть. Чтобы закрыть дыру, задайте строгий allowlist:
+
+```jsonc
+// config.json
+{ "auth": { "allowedOrigins": ["http://localhost:5173", "http://localhost:3000"] } }
+```
+
+- Либо env fallback (comma-separated): `MULTIAGENTS_ALLOWED_ORIGINS="http://localhost:5173,..."`;
+  приоритет у конфига, env используется если из конфига ничего не распарсилось.
+- Значения — полные origins (`scheme://host[:port]`), без path/slash; non-http(s) entry
+  пропускаются при разборе.
+- Пустой/отсутствующий список = прежнее loopback-поведение (обратная совместимость).
+- При непустом списке: Origin запроса обязан строго входить в allowlist (Host-эвристика
+  отключается), а **bootstrap отдаёт токен только если Host или Origin запроса ∈ allowlist**
+  (rebinding с подделанным Host получает 403 без токена). Origin-less запросы (curl/native)
+  проходят как раньше — их прикрывает токен. Смена применится после перезапуска сервера.
+
+### Exposure токена в URL
+
+Токен передаётся в query WS-upgrade (`ws://host:3000/ws?token=*** — это значит, что он попадёт
+в **логи прокси/DevTools/историю браузера**. Рекомендации:
+
+- для non-loopback bind задавайте `allowedOrigins` со списком именно тех origin'ов,
+  откуда открываете UI (иначе bootstrap будет отдавать токен и «чужим» Host);
+- не публикуйте короткоживущие ссылки с `?token=*** пересылайте токен отдельно;
+- ротируйте `authToken` при компрометации логов.
+
 ## Запуск
 
 ### Требования
