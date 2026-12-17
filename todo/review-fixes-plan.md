@@ -1,0 +1,197 @@
+# План доработок по итогам двух независимых код-ревью (2026-12-17)
+
+**Входы:** `docs/code-review-report-2026-12-17.md` (Qwen4, 4 прохода) + `docs/code-review-kling-2026-12-17.md` (Inkling-2-Mini-Basalt, 5 проходов).
+**Ветка:** `review/project-improvements`.
+**Метод:** находки верифицированы по текущему коду (12 точечных проверок — все подтверждены, кроме уточнения по ключам: origin/GitHub чист, goodline жив). Дедуплицировано ~52 находки → 8 пакетов работ (WP-A…WP-H) + Wave 0 (действия пользователя).
+
+---
+
+## Статусы находок после верификации
+
+| Утверждение ревью | Реальность на 2026-12-17 |
+|---|---|
+| Ключи в ~5 ветках origin | **Устарело**: GitHub = одна ветка `master` = `75ccfa4` (orphan, без config.json). Локальные tracking-ref'ы `origin/*` устарели → prune |
+| Ключи в goodline/* | **Подтверждено**: 5 живых веток (master, develop, teach-screen, feat/work-on-mistakes-master, feature/plan-system-integration), `git grep` находит ключ в tip-коммитах |
+| handoff_file в system-промптах | **Подтверждено**: `system/30-handoff-files.md` целиком про удалённый тул; то же в `docs/system/AGENTS-GUIDE.md`, `PROJECT-README.md` |
+| mediaType "" (index.ts:317) | Подтверждено |
+| modelRuntime значением до init (runner.ts:116 vs init():156) | Подтверждено |
+| recovery: ctxId вместо ctxDir + `() => ""` (recovery-manager.ts:90,117) | Подтверждено |
+| PUT /api/agents затирает конфиг, без try/catch | Подтверждено |
+| skill-registry: isValidId только в create() | Подтверждено (:107,:112) |
+| registry.delete без валидации id (rmSync recursive) | Подтверждено; доступно LLM через makeDeleteAgentTool |
+| planmanager.js plansDirFor — сырой join(ctxId, planId) | Подтверждено (:56-59) |
+| files.ts: SVG inline в imageExts; containment строковый без realpath | Подтверждено |
+| PUT /api/plans/:planId — no-op `{success:true}` | Подтверждено |
+
+---
+
+## Wave 0 — Секреты и remotes (действия пользователя, до кода)
+
+| # | Действие | Кто |
+|---|---|---|
+| W0.1 | **Ротация ключей**: litellm (`sk-koS7…`), gl-hub (`agents/auth.json`, боевой), eac-* — лежали в истории goodline | пользователь |
+| W0.2 | **Зачистка goodline**: ✅ РЕШЕНИЕ — удалить 5 веток на git.eltc.ru (после ротации W0.1) | пользователь |
+| W0.3 | `git remote prune origin` + удаление устаревших локальных веток с ключами (`develop`, `feat/*`, `feature/*`, `server/refactor`, `teach-screen`) | после W0.2 можно субагентом |
+| W0.4 | **`archive/full-history`** ✅ РЕШЕНИЕ: **оставить** — нужна пользователю как историяideas/отложенных доработок, к которым можно вернуться | пользователь |
+| W0.5 | gitleaks pre-commit hook — входёт в WP-H | субагент |
+
+> Одна ротация без зачистки goodline проблему не закрывает (и наоборот).
+
+---
+
+## Wave 1 — параллельно (зоны файлов не пересекаются)
+
+### WP-A 🔴 Валидация id в реестрах + IDOR планов
+**Статус: ✅ ЗАВЕРШЁН (2026-12-17)** — skill-registry (isValidId+containment на всех публичных методах), AgentRegistry.delete (формат+containment до rmSync), plans router (UUID-валидация planId + containment; plansDirFor — containment ctxId), PUT /api/agents merge-семантика + JSON 500. Тесты: skills-api.test.ts и agents-api.test.ts (новые), plans-api.test.ts (расширен). Сервер: tsc 0 ошибок, vitest 251/251. Открытые вопросы: (1) planId от LLM-тулов (plan-utils/delete-plan) не UUID-валидируется — правки в tools/planmanager.loadPlan = зона WP-F/WP-E; (2) `delete cfg.tools` в PUT agents убран (legacy-ключ `tools` теперь сохраняется как неизвестный — инертен); (3) компонентные тесты plan-manager: 3 падения в зоне подпланов/рекурсии — работа WP-E, к plansDirFor отношения не имеют.
+
+**Файлы:** `server/src/skill-registry.ts`, `server/src/registry.ts`, `api/skills.ts`, `api/agents.ts`, `api/plans.ts`, `components/plan-manager/src/planmanager.js` (+ тесты)
+- `isValidId` на входе ВСЕХ публичных методов SkillRegistry: get/update/writeFiles/delete + containment-проверка пути (эталон — `ContextStore.resolveInside`)
+- `AgentRegistry.delete`: валидация id до `rmSync(recursive)` (триггерится LLM-тулом!)
+- `api/plans.ts` + `planmanager.js plansDirFor`: `%2F`-декод planId → чтение чужих контекстов; allowlist/hex-validation + containment резолвленного пути
+- PUT /api/agents/:id — merge-семантика (читать существующий config, мержить, `!== undefined`), try/catch
+- Тесты: traversal skills/agents/plans роутеров, merge PUT agents, валидация planId
+
+**Закрывает:** R1#3(=#2 критич), R2#1, R2#2, R1-H(api agents), R1-M3(api)
+
+### WP-C 🟠 Баги серверного ядра
+**Файлы:** `server/src/{runner,session-manager,recovery-manager,mutex,queue,context-store,image-manager}.ts` (+ тесты)
+- `modelRuntime`: геттер `() => this.modelRuntime` вместо значения (runner.ts:116)
+- **Abort через очередь**: проверка `aborted` после mutex-acquire; отмена waiters (`mutex.ts`); drop очереди контекста при abort/delete_context (queue.ts API удаления); `.catch` на watchdog-abort (recovery-manager:60)
+- Recovery-аргументы: `detectIncompleteTask(ctxDir, …)` вместо ctxId; реальный `getCtxDir` в buildRouterPrompt
+- Delete-race (index.ts:245-252): дождаться close/abort перед rm; suppress событий удалённого ctx *(файл index.ts — только этот блок; остальной index.ts = WP-B; синхронизировать порядок)*
+- getSession: in-flight promise-кэш (check-then-act race)
+- truncateHistory: толерантность к битым jsonl-строкам; атомарный save context-store (tmp+rename)
+- Коллизия id контекста (crypto…slice(0,8) без loop-проверки)
+- Мелочи: ложный handoff_cancelled (L3), msgId:0 у flushPendingImages (L4), утечка pendingStartMsgIds при delete (L11)
+
+**Статус: ✅ ЗАВЕРШЁН (2026-12-17)** — все пункты закрыты: modelRuntime-геттер; abort через очереди (mutex.cancelContextWaiters + queue.dropForCtx + guard в run() после acquire + .catch watchdog-abort); recovery-аргументы (реальный getCtxDir в detectIncompleteTask/buildRouterPrompt через новый параметр RecoveryManager); delete-race — выбран вариант «await close перед rm + suppress в ContextStore.appendMessage» (guard: удаление контекста не пересоздаёт messages.jsonl; index.ts:await runner.disposeContext; disposeContext теперь возвращает Promise); getSession in-flight promise-кэш; truncateHistory фильтрует битые jsonl-строки; save() атомарный (tmp+rename); allocateCtxId с loop-проверкой занятости; L3/L4/L11. Новые тесты: session-manager.test.ts, image-manager.test.ts + расширения mutex/queue/recovery/runner-lifecycle/context-store. Сервер: tsc 0 ошибок, vitest 260/260.
+
+**Закрывает:** R1#4(mediaType? НЕТ — mediaType это WP-B), R1-H2/H3, R1-M1..M6, R2#3, R2#4
+
+### WP-E 🟠 plan-manager: корректность
+
+> **Статус: ✅ выполнен (агент WP-E, 2026-12-17).** Тесты компонента: 78 зелёных
+> (66 прежних + 12 новых в `tests/wp-e.test.js`). Файлы: `src/{plan,planstep,planmanager,index,logger}.js`,
+> `src/plan-manager.d.ts`, тесты. Решения по спорным пунктам:
+> - **M8 mutex timeout — ПОЧИНЕН** (не задокументирован): отложенное освобождение слота
+>   тайм-аутнувшего ждающего — следующий входит только после фактического завершения держателя
+>   (тест в `wp-e.test.js`). Цена: при зависшем держателе очередь замирает — предпочтительнее гонки.
+> - **Singleton — предупреждение, не пересоздание:** `getInstance(options)` после первого создания
+>   с другим contextsRoot логирует warn и возвращает существующий (пересоздание осиротило бы кэши);
+>   default-export помечен @deprecated (cwd-зависимость при импорте), PlanStep.plan() переведён
+>   на явный `PlanManager.getInstance()`.
+> - **Lost update — дешёвая версия:** mtime+size-снапшот при загрузке, eviction+перечитывание
+>   при расхождении (один stat на loadPlan). Строгий re-read-before-save под локом — возможный
+>   будущий шаг; семантика last-write-wins для конкурентных save() сохранена (сущ. тесты).
+> - **M7 сироты:** removeStep удаляет файл подплана best-effort — смена семантики относительно
+>   старого теста «файл сохраняется для истории» (тест обновлён, комментарий в нём есть).
+> - **Стейт-машина:** не реализована (официальный долг) → запись в `todo/deferred-observations.md`
+>   + TODO-комментарий над `Plan.setStepStatus`.
+> - `plansDirFor` не тронут (зона WP-A — containment уже применён параллельно).
+
+**Файлы:** `components/plan-manager/src/*.js` (+ тесты компонента 66 → больше)
+- `Plan.addPlan()` — реальное сохранение подплана на диск (сейчас только комментарий)
+- Циклы planFile A→B→A: visited-set в countSteps/detailed/findStepById (stack overflow)
+- releaseFileLock: owner-check (pid/токен) — сейчас безусловный unlink чужого свежего лока
+- Lost update: re-read-before-save / mtime-проверка `_plans` кэша; ключ кэша ctxId+planId (коллизия между контекстами)
+- Schema `version: 1` + точка миграции; fsync до rename в _saveLocked; corrupt-restore под локом
+- Удаление шага с planFile — откат сироты подплана
+- Singleton getInstance: опции после первого вызова игнорируются; import-time ROOT_DIR от cwd
+- mutex timeout → два писателя (документировать или починить)
+- ~~State-machine статусов~~ ✅ РЕШЕНИЕ: **долг** → записать в `todo/deferred-observations.md` (большая фича, не крит. баг)
+
+**Закрывает:** R1#12, R1-M1..M7(pm), R2#9, R2#18, R2#19, R2#27
+
+---
+
+## Wave 2 — параллельно (после Wave 1 в неё не пересекаться)
+
+### WP-B 🔴 Периметр: auth WS/REST + лимиты + SSRF
+**Файлы:** `server/src/index.ts`, `bind-host.ts`, `api/config.ts`, `providers.ts`, `web/src/api.ts`
+- Origin-check в ws-upgrade + shared-token (REST middleware); **обязательная auth при host≠localhost**; токен в web-клиенте
+- SSRF: валидация url провайдеров (scheme/host; приватные/link-local/metadata-эндпоинты или allowlist)
+- PUT /api/config: валидация значений (port, maxHandoffs, stallTimeoutMs, maxUploadSizeMb), атомарная запись
+- WS-лимиты: макс. длина msg.text, число/размер files[] (сейчас синхронная запись всего на диск)
+- mediaType вложений: index.ts:317 — реальный mime по расширению/magic-bytes → картинки пользователя доходят до модели *(H1 R1)*
+
+### WP-D 🟠 API-контракты и ошибки
+**Файлы:** `api/files.ts`, `api/mistakes.ts`, `api/training.ts`, `api/contexts.ts`, новый error-middleware, `api/{skills,agents,plans}.ts` (только формат ошибок)
+- Единый формат ошибок `ErrorObject{code,message,details}` + middleware; убрать `String(e)` (утечка internals) с 500; HTML-500 от Express-default
+- files.ts: SVG → attachment/nosniff/CSP `default-src 'none'`; realpath-containment (symlink escape); `\` в именах превью
+- **Доделать `PUT /api/plans/:planId`** ✅ РЕШЕНИЕ (не удалять — недоделанная фича): реальный endpoint влияния пользователя на состояние плана из UI (статусы/структура шагов), поверх готовых делегатов PlanService (`setStepStatus`/`addStep`/`removeStep` — сейчас никем не вызываются) + broadcast `plan_updated`; delete-семантика tool vs PlanService унифицировать (детали тулов — WP-F)
+- **Новый клиентский путь апдейта статуса шага** (решение #4): WS-хендлер `update_plan_step` или REST POST → `PlanService.setStepStatus` → сохранение → broadcast `plan_updated`; фронт-вайринг — WP-G
+- mistakes: GET→POST для создания сессии; in-flight кэш создания (race)
+- training complete: не глотать ошибку
+
+---
+
+## Wave 3 — параллельно
+
+### WP-F 🟡 Промпты / конфиги агентов / тулы
+**Файлы:** `system/*.md`, `docs/system/*`, `agents/*/config.json`, `server/src/tools/*`, `plan-utils.ts`
+- `30-handoff-files.md` — переписать под реальный `route_to_agent(type,title,body)`; синхронно AGENTS-GUIDE.md, PROJECT-README.md
+- `01-working-directory.md` — хардкод `/Users/anatoliy/…`; развести термины с 00-environment.md
+- denylist ×11 копий → дефолт в сервере, в конфигах только отклонения
+- deployer: пустое description (роутинг вслепую); семантика model null-vs-absent зафиксировать (registry)
+- Тулы: isError в delete-plan (+ реальная delete-семантика по решению WP-D); embed_subplan — изолировать от списка планов; убрать ручную валидацию поверх TypeBox; 4 реализации ok/err → plan-utils
+
+### WP-G 🟡 Web
+**Файлы:** `web/src/**`
+- LearningPage: stale-deps handleMsg (depsRef-паттерн), impure updater setSessions
+- ChatCore из ChatComponent/FlowManagerChat/SimpleChat (~85% дубль; lightbox+connected-check разошлись)
+- SkillsPage: рендерить ошибки (`_error`); detail-гонки AgentEditor/SkillsPage/SettingsPage (cancelled-flag)
+- MistakesPage: sentText double-send + гонка создания сессии
+- api.ts outbox: возвращать остаток при обрыве во время flush
+- PlanEditorModal ✅ РЕШЕНИЕ: **подключить** `onStatusChange` к реальному апдейту шагов (серверная часть — WP-D endpoint; здесь — wiring App.tsx вместо пустого TODO); дедуп подсчёта прогресса
+- ☰ hamburger: включить или убрать; HandlerTable → useMemo; поллинг — пауза при скрытой вкладке
+- Мёртвый код: agentColor(api.ts), ChatComponent.md, _recoveryHistory и др.; any×6; label htmlFor (~30 полей)
+- ~~Web vitest~~ ✅ РЕШЕНИЕ: **долг** (выгода невелика; UI-флоу покрывает браузерный субагент) → `todo/deferred-observations.md`
+
+---
+
+## Wave 4 — гигиена и завершение
+
+### WP-H 🟢 CI / docs / мусор
+- CI workflow (lint+tsc+vitest server, тесты компонента, build web) + root scripts
+- Lint-фикс `recovery-manager.ts:46 prefer-const`; run.sh: лог append + узкий pkill + PID-file
+- Удалить мусор: `ma-*.mjs`, `server/ws-*.mjs` (~12, включая .tmp), test_task_result_detection.sh
+- gitleaks pre-commit (W0.5)
+- Docs: политика `docs/` (игнор vs трекаются 4 файла vs ссылки из README); актуализировать README (13 агентов), PLAN-MANAGER.md, project-overview.md, todo.md; устаревшие todo/*-файлы
+- Незакоммиченные правки chain-router/git-manager config — **решение пользователя** (включить/откатить)
+
+### Финал
+- Полный регресс: tsc ×2 пакета, vitest 217+, компонент 66+, lint, `./run.sh` смоук + живой WS-ран
+- UI-тесты браузерным субагентом (Chrome :9222, изолированный контекст)
+
+---
+
+## Сводная карта «находка → WP»
+
+| WP | Находки (R1 = отчёт Qwen4, R2 = kling) |
+|---|---|
+| W0 | ключи/goodline/prune/archive |
+| A | R1#3 C3, R1 H1(api-agents), R1 M3 форматы(chастично), R2 #1 #2 |
+| B | R1 #2 C1(auth), R1 H1(mediaType), R1 M5(config валидация), R1 M4(delete-race), R2 #5 SSRF, R2 #7(config atomic), R2 #13 WS-лимиты, R2 #14 |
+| C | R1 #6 H2(modelRuntime), R1 #7 H3(abort/queue), R1 M1 M2 M3 M5 M6, R1 L3 L4 L5 L11, R2 #3 #4, R2 #7(context-store atomic) |
+| D | R1 #11 + #18(M3 форматы), R1 H2(SVG+symlink), R1 API-M1 M2, R2 #6 #8 #12, R2 #9(fsync частично) |
+| E | R1 #12 M1-M7(pm), R2 #9 #18 #19 #27 |
+| F | R1 #5(M-H1 prommpts), R1 M8 M9, R1 tools M6 M7 L1-L6, R2 #10 #11 |
+| G | R1 #13 #14 H1-H2 M1-M9 L1-L10, R2 #16 #17 |
+| H | R1 L1-L10, R2 #20-26, CI, gitleaks, мусор, docs |
+
+## Решения (обновлено после обсуждения, 2026-12-17)
+1. ✅ **goodline**: удалить ветки (после ротации ключей)
+2. ✅ **PUT /api/plans**: доделать как реальный endpoint — пользователь должен влиять на состояние плана сам, не только через тулы агентов
+3. ✅ **Стейт-машина статусов**: долг → `todo/deferred-observations.md`
+4. ✅ **PlanEditorModal**: подключить onStatusChange к реальному апдейту шагов (endpoint — WP-D, wiring — WP-G)
+5. ✅ **Web vitest**: долг → `todo/deferred-observations.md`; браузерные тесты субагентом
+6a. ✅ **`archive/full-history`**: оставить (история ideas/доработок для будущего возврата)
+6b. ✅ **Включены в коммит `101a91b`** (AGENTS.md правило goodline + model chain-router/git-manager)
+
+## Новые долги (записать в todo/deferred-observations.md на Wave 1)
+- Стейт-машина статусов плана (allowlist-переходы + рекурсивная валидация вложенных шагов в plan-manager)
+- Web vitest для критичных хуков (useServerMessages / useMessageStreamer / ChatCore после дедупа)
+
+## Рекомендованный порядок
+W0 (пользователь) → Wave 1: A ∥ C ∥ E → Wave 2: B ∥ D → Wave 3: F ∥ G → Wave 4: H → финальный регресс + UI-браузерные тесты.
+Общие правила: каждый субагент обновляет этот файл (статус WP), не стейджит его; смоук только `./run.sh`; коммиты — по явной команде пользователя ( ideally по одному на WP).

@@ -9,3 +9,14 @@
   сообщении пользователя.
 - **Где смотреть:** `server/src/runner.ts` — строка ~447 (гашение `inChain` в зависимости
   от `activeAgentId`) и ~284 (сброс при обработке следующего сообщения).
+## Стейт-машина статусов планов/шагов (plan-manager)
+
+- **Статус:** отложено (решение WP-E, 2026-12-17; официально записано как долг в секции WP-E `todo/review-fixes-plan.md`)
+- **Описание:** `setStepStatus/setStepTask` принимают любой валидный статус без проверки
+  допустимости перехода; переходы planning→approved→executing→completed ни с чем не связаны;
+  рекурсивная валидация вложенных шагов в `PlanStep.getValidationErrors` закомментирована.
+- **Риск:** средний — LLM/UI может выставить произвольный статус шага; данные не портятся
+  (валидация enum на месте), но жизненный цикл плана фактически не контролируется.
+- **Где смотреть:** `components/plan-manager/src/plan.js` (TODO над `setStepStatus`),
+  `components/plan-manager/src/planstep.js:getValidationErrors`, интеграция — WP-D
+  (`PUT /api/plans/:planId`).
