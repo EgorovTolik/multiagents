@@ -28,7 +28,8 @@ export function planProgressOf(plan: Plan | null): PlanProgress | null {
     }
   };
   countSteps(plan.steps);
-  return { done, total, percent: total > 0 ? Math.round((done / total) * 100) : 0 };
+  // QA-fixes#4: статус берём из того же источника, что и PlanEditorModal (plan.status)
+  return { done, total, percent: total > 0 ? Math.round((done / total) * 100) : 0, status: plan.status };
 }
 
 /** Статус шага по id (для снапшота «до» при optimistic update). undefined — не найден. */

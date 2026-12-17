@@ -138,7 +138,7 @@ export function useFlowManagerApi({ api, analyzedCtxId }: UseFlowManagerApiOptio
 
   // Отправка через общий сокет: при отсутствии соединения сообщение уйдёт в outbox.
   const send = useCallback(
-    (message: { type: string; ctxId?: string; text?: string }) => {
+    (message: { type: string; ctxId?: string; text?: string; files?: { filename: string; content: string }[] }) => {
       apiSend(message);
     },
     [apiSend]

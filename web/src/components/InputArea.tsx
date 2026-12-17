@@ -9,6 +9,38 @@ export interface AttachedFile {
   size: number;
 }
 
+/**
+ * QA-fixes#1: wire-формат вложений для WS `message.files` — контракт сервера
+ * (server/src/ws-validation.ts checkFiles): `{ filename, content }`, где content — base64.
+ * UI-форма AttachedFile (name/mediaType/data/size) сервер отклонял молча → маппинг в ЕДИНОЙ
+ * точке. mediaType/size не дублируем: mime сервер детектит magic-bytes'ами (attachments.ts),
+ * размер считает сам (base64ByteLength).
+ */
+export function toWsFiles(files?: AttachedFile[]): { filename: string; content: string }[] | undefined {
+  if (!files?.length) return undefined;
+  return files.map((f) => ({ filename: f.name, content: f.data }));
+}
+
+/** Чтение File[] → AttachedFile[] (превью) через FileReader. Общий хелпер чатов с вложениями. */
+export function readFilesAsAttached(
+  files: FileList | File[],
+  append: (file: AttachedFile) => void
+): void {
+  Array.from(files).forEach((file) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const base64 = (reader.result as string).split(",")[1];
+      append({
+        name: file.name,
+        mediaType: file.type || "application/octet-stream",
+        data: base64,
+        size: file.size,
+      });
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
 export function InputArea({
   input,
   onInputChange,

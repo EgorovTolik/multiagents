@@ -76,7 +76,7 @@ export function ChatHeader({
         <PlanStatusBadge
           done={planProgress.done}
           total={planProgress.total}
-          status="executing"
+          status={planProgress.status}
           onClick={onOpenPlanEditor}
         />
       )}

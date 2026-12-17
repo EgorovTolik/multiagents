@@ -13,6 +13,7 @@ import { RecoveryHistoryModal } from "./components/RecoveryHistoryModal";
 import { PlanEditorModal } from "./components/PlanEditorModal";
 import { Lightbox } from "./components/Lightbox";
 import { ToastContainer, useToasts } from "./components/Toast";
+import { readFilesAsAttached, toWsFiles } from "./components/InputArea";
 // WP-13: WS-обработка и состояние вынесены из App — здесь только оркестрация.
 import { useMessageStreamer } from "./hooks/useMessageStreamer";
 import { useServerMessages } from "./hooks/useServerMessages";
@@ -154,22 +155,7 @@ export default function App() {
   };
 
   const addFiles = useCallback((files: FileList | File[]) => {
-    Array.from(files).forEach((file) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        const base64 = (reader.result as string).split(",")[1];
-        setAttachedFiles((prev) => [
-          ...prev,
-          {
-            name: file.name,
-            mediaType: file.type || "application/octet-stream",
-            data: base64,
-            size: file.size,
-          },
-        ]);
-      };
-      reader.readAsDataURL(file);
-    });
+    readFilesAsAttached(files, (f) => setAttachedFiles((prev) => [...prev, f]));
   }, []);
 
   const renameContext = () => {
@@ -237,48 +223,87 @@ export default function App() {
     [activeCtx, plans, notify]
   );
 
+  // ─── QA-fixes#2: тосты + WS-error-оверлей видимы на ВСЕХ роутах ──────────────
+  // Раньше рендерились только в главном return — на #/agents, #/settings, #/skills,
+  // #/training, #/mistakes серверные {type:"error"} события (обработчик есть в
+  // useServerMessages → pushError) уходили в невидимый стейт. Общий слой фидбэка.
+  const wsFeedback = (
+    <>
+      <ToastContainer toasts={toasts} onDismiss={dismiss} />
+      {errorOverlay.errors.length > 0 && (
+        <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2">
+          {errorOverlay.errors.map((err) => (
+            <div
+              key={err.id}
+              className="rounded-lg bg-red-600 px-4 py-3 text-sm font-medium text-white shadow-lg"
+            >
+              {err.text}
+            </div>
+          ))}
+        </div>
+      )}
+    </>
+  );
+
   // ─── Agent Editor / Settings routes (after all hooks — Rules of Hooks) ─────────
   if (route === "#/agents") {
     return (
-      <AgentEditor
-        onBack={() => {
-          window.location.hash = "";
-        }}
-      />
+      <>
+        <AgentEditor
+          onBack={() => {
+            window.location.hash = "";
+          }}
+        />
+        {wsFeedback}
+      </>
     );
   }
   if (route === "#/settings") {
     return (
-      <SettingsPage
-        onBack={() => {
-          window.location.hash = "";
-        }}
-        busyCount={Object.keys(runnings).length}
-      />
+      <>
+        <SettingsPage
+          onBack={() => {
+            window.location.hash = "";
+          }}
+          busyCount={Object.keys(runnings).length}
+        />
+        {wsFeedback}
+      </>
     );
   }
   if (route === "#/skills") {
     return (
-      <SkillsPage
-        onBack={() => {
-          window.location.hash = "";
-        }}
-      />
+      <>
+        <SkillsPage
+          onBack={() => {
+            window.location.hash = "";
+          }}
+        />
+        {wsFeedback}
+      </>
     );
   }
   if (route.startsWith("#/training/")) {
     return (
-      <LearningPage
-        api={api}
-        onBack={(_agentId) => {
-          window.location.hash = "#/agents";
-        }}
-      />
+      <>
+        <LearningPage
+          api={api}
+          onBack={(_agentId) => {
+            window.location.hash = "#/agents";
+          }}
+        />
+        {wsFeedback}
+      </>
     );
   }
   if (route.startsWith("#/mistakes/")) {
     const analyzedCtxId = route.replace("#/mistakes/", "");
-    return <MistakesPage analyzedCtxId={analyzedCtxId} api={api} agents={agents} />;
+    return (
+      <>
+        <MistakesPage analyzedCtxId={analyzedCtxId} api={api} agents={agents} />
+        {wsFeedback}
+      </>
+    );
   }
 
   // ─── Render ────────────────────────────────────────────────────────────────────
@@ -336,7 +361,8 @@ export default function App() {
             setAttachedFiles={setAttachedFiles}
             onAddFiles={addFiles}
             onSend={(text, files) => {
-              api.send({ type: "message", ctxId: activeCtx.id, text, files });
+              // QA-fixes#1: UI AttachedFile → ws-контракт {filename, content} (ws-validation.ts)
+              api.send({ type: "message", ctxId: activeCtx.id, text, files: toWsFiles(files) });
             }}
             onApplySkills={applySkills}
             onCancelHandoff={() => api.send({ type: "cancel_handoff", ctxId: activeCtx.id })}
@@ -388,22 +414,8 @@ export default function App() {
       {/* Lightbox */}
       {lightbox && <Lightbox url={lightbox} onClose={() => setLightbox(null)} />}
 
-      {/* Toasts */}
-      <ToastContainer toasts={toasts} onDismiss={dismiss} />
-
-      {/* Errors overlay */}
-      {errorOverlay.errors.length > 0 && (
-        <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2">
-          {errorOverlay.errors.map((err) => (
-            <div
-              key={err.id}
-              className="rounded-lg bg-red-600 px-4 py-3 text-sm font-medium text-white shadow-lg"
-            >
-              {err.text}
-            </div>
-          ))}
-        </div>
-      )}
+      {/* QA-fixes#2: тосты + WS-error-оверлей (общий слой, тот же что на других роутах) */}
+      {wsFeedback}
     </div>
   );
 }

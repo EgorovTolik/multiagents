@@ -153,6 +153,8 @@ export interface PlanProgress {
   done: number;
   total: number;
   percent: number;
+  /** QA-fixes#4: фактический статус плана (PlanEditorModal показывал честно — бейдж хардкодил «executing»). */
+  status: Plan["status"];
 }
 
 export type ConnStatus = "connected" | "connecting" | "disconnected";

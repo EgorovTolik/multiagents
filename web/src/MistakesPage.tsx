@@ -5,7 +5,7 @@ import { FlowManagerChat } from "./components/FlowManagerChat";
 import type { AgentInfo, ClientApi, Message } from "./api";
 import { getJSON } from "./api";
 import { useFlowManagerApi } from "./hooks/useFlowManagerApi";
-import type { AttachedFile } from "./components/InputArea";
+import { readFilesAsAttached, toWsFiles, type AttachedFile } from "./components/InputArea";
 
 interface MistakesPageProps {
   analyzedCtxId: string;
@@ -92,10 +92,17 @@ export default function MistakesPage({ analyzedCtxId, api, agents }: MistakesPag
     [agents]
   );
 
+  // QA-fixes#3: раньше 📎 и вложения игнорировались (onAddFiles=noop, onSend без files).
+  // Теперь — тот же путь, что и в главном чате: превью через FileReader, отправка
+  // {filename, content} в общем ws-путь flow-сессии (сервер обрабатывает так же).
+  const addFlowFiles = useCallback((files: FileList | File[]) => {
+    readFilesAsAttached(files, (f) => setFlowAttachedFiles((prev) => [...prev, f]));
+  }, []);
+
   // Отправка сообщения flow-manager (создаёт сессию при первом сообщении)
   const handleFlowSend = useCallback(
-    async (text: string) => {
-      if (!text.trim()) return;
+    async (text: string, files?: AttachedFile[]) => {
+      if (!text.trim() && !files?.length) return;
       setFlowSentText(text);
       setFlowInput("");
 
@@ -111,8 +118,8 @@ export default function MistakesPage({ analyzedCtxId, api, agents }: MistakesPag
         }
       }
 
-      // Отправить сообщение через WebSocket
-      sendFlowMessage({ type: "message", ctxId: sessionId, text });
+      // Отправить сообщение через WebSocket (files → ws-контракт {filename, content})
+      sendFlowMessage({ type: "message", ctxId: sessionId, text, files: toWsFiles(files) });
     },
     [getSessionId, ensureSession, sendFlowMessage]
   );
@@ -166,8 +173,8 @@ export default function MistakesPage({ analyzedCtxId, api, agents }: MistakesPag
             setSentText={setFlowSentText}
             attachedFiles={flowAttachedFiles}
             setAttachedFiles={setFlowAttachedFiles}
-            onAddFiles={() => {}}
-            onSend={(text, _files) => handleFlowSend(text)}
+            onAddFiles={addFlowFiles}
+            onSend={(text, files) => handleFlowSend(text, files)}
             onApplySkills={() => {}}
             onAbort={() =>
               sendFlowMessage({

@@ -252,3 +252,11 @@
 ## Рекомендованный порядок
 W0 (пользователь) → Wave 1: A ∥ C ∥ E → Wave 2: B ∥ D → Wave 3: F ∥ G → Wave 4: H → финальный регресс + UI-браузерные тесты.
 Общие правила: каждый субагент обновляет этот файл (статус WP), не стейджит его; смоук только `./run.sh`; коммиты — по явной команде пользователя ( ideally по одному на WP).
+## QA-fixes (браузерное QA-тестирование, статус: ✅ применено, web-only, не закоммичено)
+
+1. **✅ Вложения из UI терялись молча** — фронт слал `files:[{name,mediaType,data,size}]`, сервер ждёт `{filename,content}` (ws-validation.ts checkFiles). Фикс: хелперы `toWsFiles`/`readFilesAsAttached` в `InputArea.tsx`; маппинг в точках отправки (`App.tsx`, `MistakesPage.tsx`, `LearningPage.tsx`). Энд-to-end по коду: message.files → runner.handleMessage (mime magic-bytes, размер base64ByteLength) → файл + markdown-ссылка в тексте user-сообщения (пузырь рендерит img через MessageRow) → imageFiles → promptOpts.images.
+2. **✅ WS `{type:"error"}` без обратной связи** — обработчик в useServerMessages был (`pushError`→ErrorOverlay), но оверлей+тосты рендерились только на главном роуте; на #/agents/#/settings/#/skills/#/training/#/mistakes ошибки были невидимы. Фикс: общий слой фидбэка `wsFeedback` в App — рендерится на всех ветках роутинга.
+3. **✅ Мёртвая кнопка 📎 в mistakes-чате** — MistakesPage: реальный `addFlowFiles` (FileReader→превью), `handleFlowSend(text, files)` шлёт `files: toWsFiles(files)` через общий ws-путь flow-сессии; тип send в useFlowManagerApi расширен files?. UX «подключить» (кнопку не убрали). Заодно подключён тот же noop-📎 в LearningPage (обучающие сессии) + там же применён toWsFiles.
+4. **✅ PlanStatusBadge «executing» вместо фактического статуса** — ChatHeader хардкодил `status="executing"`. Фикс: `PlanProgress.status` (+`planProgressOf` отдаёт `plan.status`, тот же источник что PlanEditorModal), ChatHeader прокидывает его в бейдж.
+
+Гейты: web tsc 0 / eslint 0-0 / build OK. Сервер не менялся — серверные гейты не перепроверялись. Smoke по коду для пути files — без разрывов контрактов.

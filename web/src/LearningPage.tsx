@@ -20,6 +20,7 @@ import {
 } from "./api";
 import { useMessageStreamer } from "./hooks/useMessageStreamer";
 import { ChatComponent } from "./components/ChatComponent";
+import { readFilesAsAttached, toWsFiles } from "./components/InputArea";
 import { fmtDay, formatBytes } from "./utils/format";
 
 interface Props {
@@ -609,9 +610,11 @@ export default function LearningPage({ api, onBack }: Props) {
               setSentText={setSentText}
               attachedFiles={attachedFiles}
               setAttachedFiles={setAttachedFiles}
-              onAddFiles={() => {}}
+              onAddFiles={(files) => readFilesAsAttached(files, (f) => setAttachedFiles((prev) => [...prev, f]))}
               onSend={(text, files) => {
-                api.send({ type: "message", ctxId: contextMeta.id, text, files });
+                // QA-fixes#1/#3: 📎 был noop, а files слались в старом UI-формате —
+                // тот же путь, что и в главном чате (wire-контракт {filename, content}).
+                api.send({ type: "message", ctxId: contextMeta.id, text, files: toWsFiles(files) });
               }}
               onApplySkills={() => {}}
               onCancelHandoff={() => api.send({ type: "cancel_handoff", ctxId: contextMeta.id })}
