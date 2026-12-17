@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
-import { parseModelList } from "./utils";
+import { parseModelList, writeJsonAtomic } from "./utils";
+import { validateProviderUrl } from "./ssrf-guard";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 
 export type ModelRuntimeInstance = Awaited<ReturnType<typeof ModelRuntime.create>>;
@@ -50,6 +51,20 @@ export class ProviderRegistry {
     this.defaultModel = model;
   }
 
+  /**
+   * WP-B/kling#5: SSRF-guard — провайдер используется только если его url проходит
+   * валидацию (http/https, порт 1–65535, не private/link-local/metadata; loopback ок).
+   * Вызывается ПЕРЕД каждым fetch списка моделей (PUT-валидация в api/config.ts — первая линия).
+   */
+  private async isUsableUrl(url: string): Promise<boolean> {
+    const verdict = await validateProviderUrl(url);
+    if (!verdict.ok) {
+      console.warn(`[providers] SSRF-guard: url провайдера отклонён (${verdict.reason})`);
+      return false;
+    }
+    return true;
+  }
+
   /** Запросить список моделей провайдера (OpenAI- и llama.cpp-native форматы). */
   private async fetchProviderModels(baseUrl: string, apiKey?: string): Promise<ModelFetchResult> {
     try {
@@ -77,7 +92,8 @@ export class ProviderRegistry {
 
       const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
       config.model = null;
-      fs.writeFileSync(configPath, JSON.stringify(config, null, 2), "utf8");
+      // WP-B/kling#7: атомарная запись (tmp+rename) — как context-store.save.
+      writeJsonAtomic(configPath, config);
       this.registry.reload();
     } catch (e) {
       console.log(`[providers] ошибка сброса модели агента ${agentId}:`, e);
@@ -89,6 +105,12 @@ export class ProviderRegistry {
     if (!runtime) return;
     for (const [id, cfg] of Object.entries(this.providers)) {
       if (!cfg?.url) continue;
+      // WP-B/kling#5: SSRF-guard — невалидный url не регистрируем и не дёргаем.fetch'ем.
+      if (!(await this.isUsableUrl(cfg.url))) {
+        this.providerReachable.set(id, false);
+        this.knownModelIds.set(id, new Set());
+        continue;
+      }
       const baseUrl = cfg.url.replace(/\/$/, "");
       // Живой список с сервера + fallback: модели, упомянутые в config.json
       // (глобальная default и per-agent), чтобы резолв работал даже при недоступном сервере.
@@ -146,6 +168,12 @@ export class ProviderRegistry {
       console.warn(`[providers] провайдер «${providerId}» не найден в config.json — модель ${spec} недоступна`);
       return false;
     }
+    // WP-B/kling#5: повторная SSRF-валидация перед fetch (url мог измениться через PUT
+    // без перезапуска; смена резолва домена между проверками — задокументированное ограничение).
+    if (!(await this.isUsableUrl(pcfg.url))) {
+      console.warn(`[providers] SSRF-guard: провайдер «${providerId}» отклонён — модель ${spec} недоступна`);
+      return false;
+    }
     const liveResult = await this.fetchProviderModels(pcfg.url.replace(/\/$/, ""), pcfg.apiKey);
     const live = liveResult.models;
     const known = this.knownModelIds.get(providerId) ?? new Set<string>();
@@ -200,7 +228,8 @@ export class ProviderRegistry {
         console.log(`[providers] агент ${agent.id}: модель «${modelId}» недоступна (сервер вернул ${available.size} моделей), сброшено в null`);
         cfg.model = null;
       }
-      fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+      // WP-B/kling#7: атомарная запись (tmp+rename).
+      writeJsonAtomic(cfgPath, cfg);
       this.registry.reload();
       corrected++;
     }

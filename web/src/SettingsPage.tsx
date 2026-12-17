@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getJSON } from "./api";
+import { getJSON, authHeader } from "./api";
 import { Field } from "./components/Field";
 import { ApiKeyInput } from "./components/ApiKeyInput";
 
@@ -83,7 +83,7 @@ export default function SettingsPage({
     setResetting(true);
     setResetMsg(null);
     try {
-      const res = await fetch("/api/sessions/reset", { method: "POST" });
+      const res = await fetch("/api/sessions/reset", { method: "POST", headers: authHeader() });
       const d = await res.json();
       if (!res.ok) throw new Error(d.error ?? `HTTP ${res.status}`);
       setResetMsg(`✓ Сброшено сессий: ${d.sessions}`);
@@ -208,7 +208,7 @@ export default function SettingsPage({
       };
       const res = await fetch("/api/config", {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeader() },
         body: JSON.stringify(payload),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);

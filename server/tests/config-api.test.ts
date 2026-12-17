@@ -6,7 +6,7 @@ import path from 'node:path';
 import express from 'express';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { createConfigRouter, maskApiKeys, mergeProviders, MASKED_API_KEY } from '../src/api/config';
+import { createConfigRouter, maskApiKeys, mergeProviders, validateConfigValues, MASKED_API_KEY } from '../src/api/config';
 import { resolveBindHost, DEFAULT_BIND_HOST } from '../src/bind-host';
 import type { AgentRunner } from '../src/runner';
 
@@ -158,5 +158,179 @@ describe('resolveBindHost — host из config.json', () => {
   it('явный host применяется (например 0.0.0.0 для LAN)', () => {
     expect(resolveBindHost({ host: '0.0.0.0' })).toBe('0.0.0.0');
     expect(resolveBindHost({ host: ' 192.168.1.5 ' })).toBe('192.168.1.5');
+  });
+});
+// ─── WP-B: валидация значений, authToken, SSRF-проверка url ─────────────────
+
+describe('PUT /api/config — валидация значений (WP-B/M5)', () => {
+  let dir: string;
+  let configPath: string;
+  let handle: { server: Server; baseUrl: string };
+
+  const put = (body: unknown) =>
+    fetch(`${handle.baseUrl}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+  beforeEach(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg-test-'));
+    configPath = writeConfig(dir, { model: 'prov-a/model-x', port: 3000 });
+    handle = await startTestApp(configPath);
+  });
+
+  afterEach(() => {
+    handle.server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('port вне 1–65535 / не-целый → 400 с именем поля', async () => {
+    for (const bad of [-1, 0, 70000, 3.5, '3000']) {
+      const res = await put({ port: bad });
+      expect(res.status, `port=${bad}`).toBe(400);
+      const body = await res.json();
+      expect(body.code).toBe('VALIDATION_ERROR');
+      expect((body.details as Record<string, string>).port).toBeTruthy();
+    }
+  });
+
+  it('maxHandoffs/maxRecoveries < 0 или дробные → 400; stallTimeoutMs <= 0 / maxUploadSizeMb <= 0 → 400', async () => {
+    for (const bad of [{ maxHandoffs: -1 }, { maxHandoffs: 1.5 }, { maxRecoveries: -2 }, { stallTimeoutMs: 0 }, { stallTimeoutMs: -100 }, { maxUploadSizeMb: 0 }, { maxUploadSizeMb: -5 }]) {
+      const res = await put(bad);
+      expect(res.status, JSON.stringify(bad)).toBe(400);
+    }
+  });
+
+  it('recoveryMode: только enum; мусор → 400 (раньше молча coerce в router_agent)', async () => {
+    const res = await put({ recoveryMode: 'magic' });
+    expect(res.status).toBe(400);
+    const ok = await put({ recoveryMode: 'orchestrator_check' });
+    expect(ok.ok).toBe(true);
+    const saved = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(saved.recoveryMode).toBe('orchestrator_check');
+  });
+
+  it('валидные значения сохраняются в config.json', async () => {
+    const res = await put({ port: 4000, maxHandoffs: 3, maxRecoveries: 5, stallTimeoutMs: 60000, maxUploadSizeMb: 25, model: 'p/m' });
+    expect(res.ok).toBe(true);
+    const saved = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(saved.port).toBe(4000);
+    expect(saved.maxHandoffs).toBe(3);
+    expect(saved.stallTimeoutMs).toBe(60000);
+    expect(saved.maxUploadSizeMb).toBe(25);
+    expect(saved.model).toBe('p/m');
+  });
+
+  it('несколько ошибок одновременно — все поля в details', async () => {
+    const res = await put({ port: -1, stallTimeoutMs: 0 });
+    expect(res.status).toBe(400);
+    const details = ((await res.json()) as { details: Record<string, string> }).details;
+    expect(Object.keys(details).sort()).toEqual(['port', 'stallTimeoutMs']);
+  });
+});
+
+describe('PUT/GET /api/config — authToken (WP-B/C1)', () => {
+  let dir: string;
+  let configPath: string;
+  let handle: { server: Server; baseUrl: string };
+
+  const put = (body: unknown) =>
+    fetch(`${handle.baseUrl}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+  beforeEach(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg-test-'));
+    configPath = writeConfig(dir, { port: 3000, authToken: 'existing-token-123' });
+    handle = await startTestApp(configPath);
+  });
+
+  afterEach(() => {
+    handle.server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('GET маскирует authToken как apiKey', async () => {
+    const res = await fetch(`${handle.baseUrl}/api/config`);
+    const body = await res.text();
+    expect(body).not.toContain('existing-token-123');
+    expect(JSON.parse(body).authToken).toBe(MASKED_API_KEY);
+  });
+
+  it('PUT с masked "***" сохраняет текущий токен', async () => {
+    const res = await put({ authToken: MASKED_API_KEY });
+    expect(res.ok).toBe(true);
+    expect(JSON.parse(fs.readFileSync(configPath, 'utf8')).authToken).toBe('existing-token-123');
+  });
+
+  it('PUT с новым токеном (>=8 символов) сохраняет; короткий → 400', async () => {
+    const short = await put({ authToken: 'abc' });
+    expect(short.status).toBe(400);
+    const ok = await put({ authToken: 'brand-new-token-456' });
+    expect(ok.ok).toBe(true);
+    expect(JSON.parse(fs.readFileSync(configPath, 'utf8')).authToken).toBe('brand-new-token-456');
+  });
+
+  it('PUT с пустой строкой очищает authToken', async () => {
+    const res = await put({ authToken: '' });
+    expect(res.ok).toBe(true);
+    expect('authToken' in JSON.parse(fs.readFileSync(configPath, 'utf8'))).toBe(false);
+  });
+});
+
+describe('PUT /api/config — SSRF-проверка url провайдеров (WP-B/kling#5)', () => {
+  let dir: string;
+  let configPath: string;
+  let handle: { server: Server; baseUrl: string };
+
+  const put = (body: unknown) =>
+    fetch(`${handle.baseUrl}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+  beforeEach(async () => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfg-test-'));
+    configPath = writeConfig(dir, { port: 3000 });
+    handle = await startTestApp(configPath);
+  });
+
+  afterEach(() => {
+    handle.server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('metadata/link-local/private literal → 400 с причиной', async () => {
+    for (const url of ['http://169.254.169.254/latest/meta-data', 'http://10.0.0.1/', 'http://192.168.1.1:8080']) {
+      const res = await put({ providers: { evil: { url, apiKey: 'x' } } });
+      expect(res.status, url).toBe(400);
+      const body = await res.json();
+      expect(body.message).toContain('evil');
+    }
+    // конфиг не изменён отклонённым PUT'ом
+    expect(JSON.parse(fs.readFileSync(configPath, 'utf8')).providers).toBeUndefined();
+  });
+
+  it('схема не http/https → 400', async () => {
+    const res = await put({ providers: { bad: { url: 'ftp://host.example:21', apiKey: 'x' } } });
+    expect(res.status).toBe(400);
+  });
+
+  it('loopback-провайдер (localhost:44221) проходит и сохраняется', async () => {
+    const res = await put({ providers: { 'eac-mac-ai': { url: 'http://localhost:44221', apiKey: 'sk-x' } } });
+    expect(res.ok).toBe(true);
+    const saved = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    expect(saved.providers['eac-mac-ai'].url).toBe('http://localhost:44221');
+  });
+});
+
+describe('validateConfigValues (unit)', () => {
+  it('пустой body → нет ошибок; граничные значения валидны', () => {
+    expect(Object.keys(validateConfigValues({}))).toHaveLength(0);
+    expect(Object.keys(validateConfigValues({ port: 1, maxHandoffs: 0, stallTimeoutMs: 1, maxUploadSizeMb: 0.5, recoveryMode: 'router_agent' }))).toHaveLength(0);
   });
 });

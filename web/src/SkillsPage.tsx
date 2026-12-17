@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getJSON } from "./api";
+import { getJSON, authHeader } from "./api";
 import PageHeader from "./components/PageHeader";
 import { Field } from "./components/Field";
 import { SectionFiles } from "./components/SectionFiles";
@@ -192,12 +192,12 @@ export default function SkillsPage({ onBack }: { onBack: () => void }) {
       const res = isNew
         ? await fetch("/api/skills", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "application/json", ...authHeader() },
             body: JSON.stringify(data),
           })
         : await fetch(`/api/skills/${encodeURIComponent(data.id)}`, {
             method: "PUT",
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "application/json", ...authHeader() },
             body: JSON.stringify({
               name: data.name,
               description: data.description,
@@ -237,7 +237,7 @@ export default function SkillsPage({ onBack }: { onBack: () => void }) {
       return;
     }
     if (!confirm(`Удалить навык «${name}»?`)) return;
-    fetch(`/api/skills/${encodeURIComponent(id)}`, { method: "DELETE" })
+    fetch(`/api/skills/${encodeURIComponent(id)}`, { method: "DELETE", headers: authHeader() })
       .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then(() => {
         // Сбрасываем редактор только если удалённый навык был открыт в нём

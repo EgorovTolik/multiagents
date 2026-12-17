@@ -51,3 +51,13 @@ export function readJson<T>(filePath: string, fallback: T): T {
     return fallback;
   }
 }
+
+/**
+ * Атомарная запись JSON: tmp + rename (паттерн WP-C/context-store.save; kling#7).
+ * Конкурентное чтение никогда не видит полузаписанный файл.
+ */
+export function writeJsonAtomic(filePath: string, value: unknown): void {
+  const tmp = `${filePath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(value, null, 2));
+  fs.renameSync(tmp, filePath);
+}

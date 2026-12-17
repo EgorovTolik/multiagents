@@ -46,7 +46,10 @@ vi.mock('node:fs', () => {
   const writeFileSync = vi.fn((p: string, content: string) => {
     mockWriteCalls.push({ path: String(p), content });
   });
-  const mod = { existsSync, readFileSync, writeFileSync };
+  // WP-B/kling#7: providers.ts теперь пишет конфиги атомарно (utils.writeJsonAtomic:
+  // tmp + rename) — мок должен提供 renameSync, иначе падает на fs.renameSync.
+  const renameSync = vi.fn((_from: string, _to: string) => {});
+  const mod = { existsSync, readFileSync, writeFileSync, renameSync };
   return { ...mod, default: mod };
 });
 

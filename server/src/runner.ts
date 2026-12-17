@@ -35,6 +35,7 @@ import { HandoffManager } from "./handoff-manager.js";
 import { RecoveryManager } from "./recovery-manager.js";
 import { ImageManager, fmtSize } from "./image-manager.js";
 import { readJson } from "./utils.js";
+import { randomHex } from "./attachments.js";
 import { extractText, isImage, sanitizeFileLinks, generateName } from "./utils-runner.js";
 import type { ServerToClientMessage } from "./ws-types.ts";
 import { createLogger, truncateForLog } from "./logger.js";
@@ -292,7 +293,9 @@ export class AgentRunner {
         const now = new Date();
         const p2 = (n: number) => String(n).padStart(2, "0");
         const stamp = `${p2(now.getDate())}.${p2(now.getMonth()+1)}.${now.getFullYear()}-${p2(now.getHours())}.${p2(now.getMinutes())}.${p2(now.getSeconds())}`;
-        const fname = `${now.getTime()}-${stamp}${ext}`;
+        // WP-B/L6: timestamp-в-мс коллидировал при двух вложениях в одну и ту же
+        // миллисекунду (второе перезаписывало первое) — добавлен случайный суффикс.
+        const fname = `${now.getTime()}-${randomHex(3)}-${stamp}${ext}`;
         const buf = Buffer.from(f.data, "base64");
         fs.writeFileSync(path.join(filesDir, fname), buf);
         fs.writeFileSync(path.join(PROJECT_ROOT, "previews", fname), buf);

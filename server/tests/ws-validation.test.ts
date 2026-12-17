@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { parseClientMessage, computeMaxWsPayloadBytes } from '../src/ws-validation';
+import { parseClientMessage, computeMaxWsPayloadBytes, computeWsLimits } from '../src/ws-validation';
 import { ArchiveQueue } from '../src/archive-queue';
 
 const VALID_CTX = 'deadbeef';
@@ -231,5 +231,63 @@ describe('ArchiveQueue — дубли prepare_archive', () => {
     expect(errs.length).toBeGreaterThan(0);
     // после error повторный enqueue снова разрешён
     expect(queue.enqueue('aaaa1111')).toBe(true);
+  });
+});
+// ─── WP-B/kling#13: лимиты содержимого WS-сообщений ────────────────────────
+
+describe('parseClientMessage — лимиты (WP-B #13)', () => {
+  const baseMsg = { type: 'message', ctxId: VALID_CTX, text: 'привет' };
+
+  it('computeWsLimits: maxFileBytes следует за maxUploadSizeMb; остальное — константы', () => {
+    const def = computeWsLimits();
+    expect(def.maxTextChars).toBe(200_000);
+    expect(def.maxFiles).toBe(20);
+    expect(def.maxFileBytes).toBe(50 * 1024 * 1024);
+    expect(computeWsLimits(10).maxFileBytes).toBe(10 * 1024 * 1024);
+    for (const bad of [0, -5, NaN, Infinity, 'big']) {
+      expect(computeWsLimits(bad as number).maxFileBytes, String(bad)).toBe(50 * 1024 * 1024);
+    }
+  });
+
+  it('msg.text длиннее лимита → отклонение (дефолт не мешает обычным сообщениям)', () => {
+    const ok = parseClientMessage(JSON.stringify(baseMsg));
+    expect(ok.ok).toBe(true);
+
+    const tight = parseClientMessage(JSON.stringify({ ...baseMsg, text: 'x'.repeat(101) }), {
+      maxTextChars: 100, maxFiles: 20, maxFileBytes: 50 * 1024 * 1024,
+    });
+    expect(tight.ok).toBe(false);
+    if (!tight.ok) expect(tight.error).toContain('слишком длинное');
+  });
+
+  it('files[] больше maxFiles → отклонение', () => {
+    const files = Array.from({ length: 3 }, (_, i) => ({ filename: `f${i}.txt`, content: 'aGVsbG8=' }));
+    const ok = parseClientMessage(JSON.stringify({ ...baseMsg, files }), {
+      maxTextChars: 1000, maxFiles: 2, maxFileBytes: 50 * 1024 * 1024,
+    });
+    expect(ok.ok).toBe(false);
+    if (!ok.ok) expect(ok.error).toContain('много вложений');
+  });
+
+  it('размер одного файла (после base64-decode) больше maxFileBytes → отклонение с именем', () => {
+    const content = Buffer.alloc(100, 0x41).toString('base64'); // ровно 100 байт
+    const tooSmall = parseClientMessage(
+      JSON.stringify({ ...baseMsg, text: '', files: [{ filename: 'big.bin', content }] }),
+      { maxTextChars: 1000, maxFiles: 20, maxFileBytes: 50 },
+    );
+    expect(tooSmall.ok).toBe(false);
+    if (!tooSmall.ok) expect(tooSmall.error).toContain('big.bin');
+
+    const fits = parseClientMessage(
+      JSON.stringify({ ...baseMsg, text: '', files: [{ filename: 'big.bin', content }] }),
+      { maxTextChars: 1000, maxFiles: 20, maxFileBytes: 1000 },
+    );
+    expect(fits.ok).toBe(true);
+  });
+
+  it('лимит по умолчанию не режет легитимный скриншот ~2 MB', () => {
+    const png = Buffer.alloc(2 * 1024 * 1024, 0x89).toString('base64');
+    const r = parseClientMessage(JSON.stringify({ ...baseMsg, text: '', files: [{ filename: 's.png', content: png }] }));
+    expect(r.ok).toBe(true);
   });
 });

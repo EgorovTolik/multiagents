@@ -12,6 +12,14 @@ import { AgentRunner } from "./runner";
 import { toErrorObject } from "./error-types";
 import { readJson } from "./utils";
 import { resolveBindHost } from "./bind-host";
+import {
+  resolveAuthMode,
+  createAuthMiddleware,
+  createBootstrapHandler,
+  evaluateWsUpgrade,
+  BOOTSTRAP_PATH,
+} from "./auth";
+import { detectAttachmentMediaType, base64ByteLength } from "./attachments";
 import { createAgentsRouter } from "./api/agents";
 import { createContextsRouter } from "./api/contexts";
 import { createPlansRouter } from "./api/plans";
@@ -24,7 +32,7 @@ import { createConfigRouter } from "./api/config";
 import { createProvidersRouter } from "./api/providers";
 import { createMistakesRouter } from "./api/mistakes";
 import { ArchiveQueue } from "./archive-queue";
-import { parseClientMessage, computeMaxWsPayloadBytes } from "./ws-validation";
+import { parseClientMessage, computeMaxWsPayloadBytes, computeWsLimits } from "./ws-validation";
 import type { ServerToClientMessage } from "./ws-types";
 import { createLogger } from "./logger";
 
@@ -37,6 +45,8 @@ interface ServerConfig {
   providers?: Record<string, { url?: string; apiKey?: string }>;
   apiKeys?: Record<string, string>;
   maxUploadSizeMb?: number;
+  /** WP-B/C1: shared-token для WS (?token=*** и REST (X-Token); см. src/auth.ts. */
+  authToken?: string;
 }
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -47,6 +57,20 @@ const config: ServerConfig = readJson(path.join(root, "config.json"), {});
 const PORT = config.port ?? 3000;
 // Хост привязки из config.json; по умолчанию только localhost (не доступен из LAN).
 const HOST = resolveBindHost(config);
+
+// === Auth WS/REST (WP-B/C1) — режимы и trust-модель: src/auth.ts (шапка модуля). ===
+// Режимы: (1) нет токена + loopback-bind → auth выключен (Origin-check); (2) токен задан →
+// обязателен везде; (3) bind≠loopback без токена → fail-fast ниже. Смена host/authToken
+// в PUT /api/config применится после перезапуска сервера.
+const authResolution = resolveAuthMode(config, HOST);
+if (authResolution.fatalError) {
+  logger.error(`FATAL: ${authResolution.fatalError}`);
+  process.exit(1);
+}
+const authMode = authResolution.mode;
+if (authMode.required) {
+  logger.info("Auth WS/REST: включён (authToken из config.json; веб-клиент получает токен через /api/auth/bootstrap)");
+}
 const AGENTS_DIR = path.join(root, "agents");
 const SKILLS_DIR = path.join(root, "skills");
 const CONTEXTS_DIR = path.join(root, "contexts");
@@ -155,6 +179,11 @@ app.use((req, res, next) => {
 
 app.use(express.json({ limit: "50mb" })); // JSON body parser (включая большие файлы)
 
+// WP-B/C1: Origin-check + X-Token для всех /api/* (bootstrap — своё исключение,
+// loopback-only). Монтируется ДО роутеров.
+app.use(createAuthMiddleware(authMode));
+app.get(BOOTSTRAP_PATH, createBootstrapHandler(authMode));
+
 const CONFIG_PATH = path.join(root, "config.json");
 /** Кеш моделей провайдеров: { providerId: { models: string[], fetchedAt: number } } */
 const modelsCache: Record<string, { models: string[]; fetchedAt: number }> = {};
@@ -162,7 +191,7 @@ const modelsCache: Record<string, { models: string[]; fetchedAt: number }> = {};
 // Подключение API роутеров
 app.use(createAgentsRouter(registry, AGENTS_DIR, broadcast));
 app.use(createContextsRouter(store));
-app.use(createPlansRouter(runner));
+app.use(createPlansRouter(runner, broadcast));
 app.use(createTrainingRouter(store, runner, registry, broadcast));
 app.use(createFilesRouter(store, root, CONTEXTS_DIR, ARCHIVES_DIR));
 app.use(createSkillsRouter(skillRegistry, broadcast));
@@ -176,6 +205,9 @@ const server = http.createServer(app);
 // Лимит размера одного WS-фрейма: payload содержит текст + base64-вложения (files).
 // Связан с конфигом maxUploadSizeMb (config.json, default 50 MB) с запасом на base64/JSON.
 const MAX_WS_PAYLOAD_BYTES = computeMaxWsPayloadBytes(config.maxUploadSizeMb);
+// WP-B/kling#13: лимиты содержимого сообщения (текст/число и размер вложений).
+// Считаются один раз при старте; смена maxUploadSizeMb применится после перезапуска.
+const wsLimits = computeWsLimits(config.maxUploadSizeMb);
 // WS живёт строго на пути /ws (WP-11): клиент ходит относительным путём через Vite-proxy
 // (`/api` и `/ws` проксируются на :3000). Режим noServer + явный upgrade-фильтр pathname,
 // чтобы HTTP-upgrade по другим путям (например /api) не захватывался ws-сервером.
@@ -190,6 +222,18 @@ server.on("upgrade", (req, socket, head) => {
   }
   if (pathname !== "/ws") {
     socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+  // WP-B/C1: Origin-allowlist + токен в query (?token=*** — решение в чистой
+  // функции evaluateWsUpgrade (src/auth.ts), покрыта юнит-тестами.
+  const decision = evaluateWsUpgrade(
+    { origin: req.headers.origin, host: req.headers.host, url: req.url ?? "/" },
+    authMode,
+  );
+  if (!decision.ok) {
+    logger.warn(`[ws] upgrade отклонён (${decision.status}): ${decision.reason}`);
+    socket.write(`HTTP/1.1 ${decision.status} ${decision.reason}\r\nConnection: close\r\n\r\n`);
     socket.destroy();
     return;
   }
@@ -225,7 +269,7 @@ wss.on("connection", (ws) => {
   ws.on("message", async (raw) => {
     // Schema-валидация входящих сообщений (WP-3): мусорный payload → error-ответ,
     // соединение остаётся живым. Невалидный JSON тоже не роняет handler.
-    const parsed = parseClientMessage(raw);
+    const parsed = parseClientMessage(raw, wsLimits);
     if (!parsed.ok) {
       logger.warn(`[ws] Отклонено сообщение от клиента: ${parsed.error}`);
       send({ type: "error", message: parsed.error });
@@ -315,10 +359,19 @@ wss.on("connection", (ws) => {
             store.save(trainingCtx, "training");
             broadcast({ type: "training_session_reopened", sessionId: msg.ctxId });
           }
+          // WP-B/H1: реальный mime вложения (magic-bytes + расширение) вместо
+          // хардкод-"" — иначе isImage() всегда false и картинки не доходили до модели.
+          // WP-B/L6: size считается по реальным байтам после base64-decode,
+          // а не по длине строки base64 (+33%).
           await runner.handleMessage(
             msg.ctxId,
             msg.text,
-            msg.files?.map((f) => ({ name: f.filename, data: f.content, mediaType: "", size: f.content.length }))
+            msg.files?.map((f) => ({
+              name: f.filename,
+              data: f.content,
+              mediaType: detectAttachmentMediaType(f.filename, f.content),
+              size: base64ByteLength(f.content),
+            }))
           );
           break;
         }

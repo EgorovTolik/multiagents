@@ -160,10 +160,64 @@ export type ConnStatus = "connected" | "connecting" | "disconnected";
 /**
  * Относительный WS-URL через текущий host (WP-11): в dev — Vite-proxy `/ws` → :3000,
  * на прод-сервере — тот же :3000. Сервер принимает upgrade только на pathname `/ws`.
+ * WP-B/C1: если сервер требует токен (authToken в его config.json), подставляем `?token=***
+ * (вызывается после initAuthToken(), иначе токен ещё неизвестен).
  */
 export function wsUrl(): string {
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  return `${proto}://${location.host}/ws`;
+  const token = currentAuthToken();
+  const qs = token ? `?token=${encodeURIComponent(token)}` : "";
+  return `${proto}://${location.host}/ws${qs}`;
+}
+
+// ─── Auth token (WP-B/C1) ──────────────────────────────────────────────
+//
+// Сервер (src/auth.ts) отдаёт shared-token через GET /api/auth/bootstrap — только
+// loopback-клиенту, поэтому чужая webpage прочесть его не может. Режим «auth выключен»
+// (дефолт: локальная разработка) → bootstrap вернёт { token: null }, клиент идёт как раньше.
+
+let cachedToken: string | null = null; // null = ещё не получали или токена нет
+let authInit: Promise<void> | null = null;
+
+/** Idempotent+cached получение токена с сервера (bootstrap). Ошибки сети не фатальны. */
+export function initAuthToken(): Promise<string | null> {
+  if (!authInit) {
+    authInit = (async () => {
+      try {
+        const r = await fetch("/api/auth/bootstrap", { cache: "no-store" });
+        if (!r.ok) return; // auth-режим unknown → идём без токена
+        const d = (await r.json()) as { token?: unknown };
+        cachedToken = typeof d.token === "string" && d.token.length > 0 ? d.token : null;
+      } catch {
+        /* сервер недоступен / прокси отдал ошибку — идём без токена */
+      }
+    })();
+  }
+  return authInit.then(() => cachedToken);
+}
+
+/** Текущий токен синхронно (после резолва initAuthToken). */
+export function currentAuthToken(): string | null {
+  return cachedToken || null;
+}
+
+/** Синхронные auth-заголовки для прямых fetch() в компонентах (для WP-G). */
+export function authHeader(): Record<string, string> {
+  const t = currentAuthToken();
+  return t ? { "X-Token": t } : {};
+}
+
+/**
+ * fetch с авто-bootstrap токена и заголовком X-Token — использовать ВМЕСТО голого
+ * fetch() для всех REST-вызовов /api/* (иначе при включённом auth будет 401).
+ */
+export async function apiFetch(url: string, init?: RequestInit): Promise<Response> {
+  await initAuthToken();
+  const t = currentAuthToken();
+  if (!t) return fetch(url, init);
+  const headers = new Headers(init?.headers);
+  headers.set("X-Token", t);
+  return fetch(url, { ...init, headers });
 }
 
 /** Лимит offline-outbox: старше — отбрасываем с warn (см. useServer.send). */
@@ -192,9 +246,10 @@ export class ApiError extends Error {
   }
 }
 
-/** fetch с проверкой r.ok и парсингом JSON — базовый строитель для getJSON/postJSON. */
+/** fetch с проверкой r.ok и парсингом JSON — базовый строитель для getJSON/postJSON.
+ *  Через apiFetch: X-Token подставляется автоматически (WP-B). */
 export async function fetchJSON<T>(url: string, init?: RequestInit): Promise<T> {
-  const r = await fetch(url, init);
+  const r = await apiFetch(url, init);
   const text = await r.text();
   if (!r.ok) throw new ApiError(r.status, url, text);
   try {
@@ -275,6 +330,8 @@ export function useServer(
     let closed = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let attempt = 0; // счётчик подряд идущих неудачных реконнектов для backoff
+    // WP-B: до первого connect получаем auth-токен (bootstrap); реконнекты уже
+    // используют кэшированный токен синхронно в wsUrl().
 
     function flushOutbox(ws: WebSocket) {
       const outbox = outboxRef.current;
@@ -336,7 +393,9 @@ export function useServer(
       };
     }
 
-    connect();
+    void initAuthToken().then(() => {
+      if (!closed) connect();
+    });
     return () => {
       closed = true;
       if (timer) clearTimeout(timer);
@@ -350,7 +409,7 @@ export function useServer(
 /** Запрос размеров директорий контекстов в байтах: { [ctxId]: number } */
 export async function fetchContextSizes(): Promise<Record<string, number>> {
   try {
-    const r = await fetch("/api/context-sizes");
+    const r = await apiFetch("/api/context-sizes");
     if (!r.ok) return {};
     return (await r.json()) as Record<string, number>;
   } catch {
@@ -373,7 +432,7 @@ export interface TrainingSession {
 
 /** Создать обучающую сессию для агента */
 export async function createTrainingSession(agentId: string): Promise<TrainingSession> {
-  const r = await fetch(`/api/training/sessions/${encodeURIComponent(agentId)}`, {
+  const r = await apiFetch(`/api/training/sessions/${encodeURIComponent(agentId)}`, {
     method: "POST",
   });
   if (!r.ok) throw new Error(`HTTP ${r.status}: ${await r.text()}`);
@@ -382,14 +441,14 @@ export async function createTrainingSession(agentId: string): Promise<TrainingSe
 
 /** Список обучающих сессий агента */
 export async function listTrainingSessions(agentId: string): Promise<TrainingSession[]> {
-  const r = await fetch(`/api/training/agents/${encodeURIComponent(agentId)}/sessions`);
+  const r = await apiFetch(`/api/training/agents/${encodeURIComponent(agentId)}/sessions`);
   if (!r.ok) throw new Error(`HTTP ${r.status}: ${await r.text()}`);
   return r.json();
 }
 
 /** Завершить обучающую сессию (пометить как completed, не удаляя историю) */
 export async function completeTrainingSession(sessionId: string): Promise<void> {
-  const r = await fetch(`/api/training/sessions/${encodeURIComponent(sessionId)}/complete`, {
+  const r = await apiFetch(`/api/training/sessions/${encodeURIComponent(sessionId)}/complete`, {
     method: "POST",
   });
   if (!r.ok) throw new Error(`HTTP ${r.status}: ${await r.text()}`);
@@ -397,7 +456,7 @@ export async function completeTrainingSession(sessionId: string): Promise<void> 
 
 /** Переименовать обучающую сессию */
 export async function renameTrainingSession(sessionId: string, name: string): Promise<void> {
-  const r = await fetch(`/api/training/sessions/${encodeURIComponent(sessionId)}/rename`, {
+  const r = await apiFetch(`/api/training/sessions/${encodeURIComponent(sessionId)}/rename`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ name }),
@@ -407,7 +466,7 @@ export async function renameTrainingSession(sessionId: string, name: string): Pr
 
 /** Удалить обучающую сессию */
 export async function deleteTrainingSession(sessionId: string): Promise<void> {
-  const r = await fetch(`/api/training/sessions/${encodeURIComponent(sessionId)}`, {
+  const r = await apiFetch(`/api/training/sessions/${encodeURIComponent(sessionId)}`, {
     method: "DELETE",
   });
   if (!r.ok) throw new Error(`HTTP ${r.status}: ${await r.text()}`);

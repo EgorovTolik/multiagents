@@ -8,6 +8,7 @@
  */
 
 import { isValidCtxId } from "./context-store";
+import { base64ByteLength } from "./attachments";
 import type { ClientToServerMessage } from "./ws-types";
 
 export type ParseResult =
@@ -59,10 +60,15 @@ function checkOptionalString(obj: Record<string, unknown>, field: string): strin
   return typeof v === "string" ? null : `Поле «${field}» должно быть строкой`;
 }
 
-/** Валидация files из сообщения `message`: массив { filename: string, content: string }. */
-function checkFiles(v: unknown): string | null {
+/** Валидация files из сообщения `message`: массив { filename: string, content: string }.
+ *  WP-B/kling#13: лимит числа файлов и размера каждого (после base64-decode) —
+ *  иначе один клиент может записать на диск сотни MB синхронно. */
+function checkFiles(v: unknown, limits: WsLimits): string | null {
   if (v === undefined || v === null) return null;
   if (!Array.isArray(v)) return "Поле «files» должно быть массивом";
+  if (v.length > limits.maxFiles) {
+    return `Слишком много вложений: ${v.length} (максимум ${limits.maxFiles})`;
+  }
   for (const f of v as unknown[]) {
     if (!isPlainObject(f)) return "Элемент «files» должен быть объектом";
     const o = f as { filename?: unknown; content?: unknown };
@@ -71,6 +77,10 @@ function checkFiles(v: unknown): string | null {
     }
     if (typeof o.content !== "string") {
       return "В элементе «files» отсутствует content (строка, base64)";
+    }
+    const bytes = base64ByteLength(o.content);
+    if (bytes > limits.maxFileBytes) {
+      return `Вложение «${o.filename.slice(0, 60)}» слишком большое: ${Math.round(bytes / 1024 / 1024)} MB (максимум ${Math.round(limits.maxFileBytes / 1024 / 1024)} MB)`;
     }
   }
   return null;
@@ -82,12 +92,46 @@ function toMessage(obj: Record<string, unknown>): ClientToServerMessage {
   return obj as unknown as ClientToServerMessage;
 }
 
+// === Лимиты содержимого WS-сообщений (WP-B/kling#13) ===
+
+export interface WsLimits {
+  /** Максимальная длина msg.text в символах. */
+  maxTextChars: number;
+  /** Максимальное число элементов files[]. */
+  maxFiles: number;
+  /** Максимальный размер ОДНОГО вложения в байтах (после base64-decode). */
+  maxFileBytes: number;
+}
+
+const MB = 1024 * 1024;
+/** Дефолтные лимиты: текст ~200K символов, 20 файлов, 50 MB на файл (= default maxUploadSizeMb). */
+export const DEFAULT_WS_LIMITS: WsLimits = {
+  maxTextChars: 200_000,
+  maxFiles: 20,
+  maxFileBytes: 50 * MB,
+};
+
+/**
+ * Лимиты из конфига: размер файла следует за maxUploadSizeMb (тот же источник,
+ * что и maxPayload WS-фрейма — computeMaxWsPayloadBytes). Text/file-count — константы.
+ */
+export function computeWsLimits(maxUploadSizeMb?: number): WsLimits {
+  const mb =
+    typeof maxUploadSizeMb === "number" && Number.isFinite(maxUploadSizeMb) && maxUploadSizeMb > 0
+      ? maxUploadSizeMb
+      : DEFAULT_WS_LIMITS.maxFileBytes / MB;
+  return { ...DEFAULT_WS_LIMITS, maxFileBytes: Math.round(mb * MB) };
+}
+
 /**
  * Разбирает и валидирует одно входящее WS-сообщение (RawData из ws: строка, Buffer
  * или ArrayBuffer текстового кадра). Возвращает типизированное сообщение либо
  * ошибку для ответа клиенту.
  */
-export function parseClientMessage(raw: string | Buffer | ArrayBuffer | Buffer[]): ParseResult {
+export function parseClientMessage(
+  raw: string | Buffer | ArrayBuffer | Buffer[],
+  limits: WsLimits = DEFAULT_WS_LIMITS,
+): ParseResult {
   let text: string;
   if (typeof raw === "string") {
     text = raw;
@@ -144,12 +188,15 @@ export function parseClientMessage(raw: string | Buffer | ArrayBuffer | Buffer[]
       if (!err && typeof parsed.text !== "string") {
         err = "Поле «text» обязательно и должно быть строкой";
       }
+      if (!err && typeof parsed.text === "string" && parsed.text.length > limits.maxTextChars) {
+        err = `Сообщение слишком длинное: ${parsed.text.length} символов (максимум ${limits.maxTextChars})`;
+      }
       if (!err && typeof parsed.text === "string" && parsed.text.trim().length === 0) {
         // Пустой текст допустим только вместе с вложениями.
         const hasFiles = Array.isArray(parsed.files) && parsed.files.length > 0;
         if (!hasFiles) err = "Пустой текст сообщения (без вложений)";
       }
-      if (!err) err = checkFiles(parsed.files);
+      if (!err) err = checkFiles(parsed.files, limits);
       break;
     }
     case "prepare_archive":

@@ -2,6 +2,7 @@ import { Router } from "express";
 import fs from "fs";
 import { notFoundError, validationError, networkError } from "../error-types";
 import { parseModelList } from "../utils";
+import { validateProviderUrl } from "../ssrf-guard";
 
 const MODELS_CACHE_TTL = 5 * 60 * 1000; // 5 минут
 
@@ -33,6 +34,14 @@ export function createProvidersRouter(configPath: string, modelsCache: Record<st
     const cached = modelsCache[providerId];
     if (cached && Date.now() - cached.fetchedAt < MODELS_CACHE_TTL) {
       res.json({ models: cached.models, cached: true, fetchedAt: cached.fetchedAt });
+      return;
+    }
+
+    // WP-B/kling#5: SSRF-guard — url мог быть записан до включения guard'а или
+    // измениться на диске мимо PUT; перепроверяем перед fetch с Bearer-ключом.
+    const guard = await validateProviderUrl(provider.url);
+    if (!guard.ok) {
+      res.status(400).json(validationError(`URL провайдера «${providerId}» отклонён SSRF-guard`, { reason: guard.reason }));
       return;
     }
 

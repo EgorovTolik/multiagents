@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getJSON } from "../api";
+import { getJSON, authHeader } from "../api";
 import type { ClientApi, Message, ServerMsg } from "../api";
 import { useMessageStreamer } from "./useMessageStreamer";
 
@@ -67,7 +67,7 @@ export function useFlowManagerApi({ api, analyzedCtxId }: UseFlowManagerApiOptio
   const loadExistingSession = useCallback(async (): Promise<string | null> => {
     try {
       // GET endpoint: find existing or create new
-      const response = await fetch(`/api/work-on-mistakes/sessions/${analyzedCtxId}`);
+      const response = await fetch(`/api/work-on-mistakes/sessions/${analyzedCtxId}`, { headers: authHeader() });
 
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}: ${await response.text()}`);
@@ -109,7 +109,7 @@ export function useFlowManagerApi({ api, analyzedCtxId }: UseFlowManagerApiOptio
     try {
       const response = await fetch("/api/work-on-mistakes/sessions", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeader() },
         body: JSON.stringify({ analyzedCtxId }),
       });
 
