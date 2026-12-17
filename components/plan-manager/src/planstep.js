@@ -3,7 +3,8 @@
  */
 
 import { randomUUID } from 'crypto';
-import { Plan } from './plan.js';
+import { Plan, removeSubplanFile, MAX_NESTING_DEPTH, nestingDepthError } from './plan.js';
+import { getLogger } from './logger.js';
 
 // Типы статусов (JSDoc)
 /** @typedef {'pending'|'in_progress'|'done'|'blocked'} StepStatus */
@@ -48,15 +49,17 @@ export class PlanStep {
   /**
    * Найти шаг по ID среди подшагов и встроенного подплана.
    * @param {string} stepId - ID шага для поиска
+   * @param {number} [_depth] Внутренний счётчик глубины (guard циклов planFile, WP-E/M2).
    * @returns {Promise<PlanStep|null>} Найденный шаг или null
    */
-  async findStepById(stepId) {
+  async findStepById(stepId, _depth = 0) {
+    if (_depth > MAX_NESTING_DEPTH) throw nestingDepthError(this.planFile || `step ${this.id}`);
     // Сначала проверяем inline steps
     for (const step of this._steps) {
       // Вложенный шаг принадлежит этому шагу, а не деду
       step.parentPlan = this;
       if (step.id === stepId) return step;
-      const found = await step.findStepById(stepId);
+      const found = await step.findStepById(stepId, _depth + 1);
       if (found) return found;
     }
 
@@ -64,10 +67,12 @@ export class PlanStep {
     let plan = await this.plan();
     if (plan) {
       try {
-        const found = await plan.findStepById(stepId);
+        const found = await plan.findStepById(stepId, _depth + 1);
         if (found) return found;
       } catch (e) {
-        // Шаг не найден в embedded plan
+        // Шаг не найден в embedded plan — нормальный ход поиска.
+        // WP-E/M7: раньше ошибки глотались молча; логируем на debug-уровне.
+        getLogger().debug(`[step] Шаг ${stepId} не найден во встроенном подплане ${this.planFile}: ${e.message}`);
       }
     }
 
@@ -110,20 +115,27 @@ export class PlanStep {
   /**
    * Удалить шаг по ID из inline steps, рекурсивных подшагов или встроенного подплана.
    * @param {string} stepId - ID шага для удаления
+   * @param {number} [_depth] Внутренний счётчик глубины (guard циклов planFile, WP-E/M2).
    * @returns {Promise<boolean>} true если шаг найден и удален, иначе false
    */
-  async removeStep(stepId) {
+  async removeStep(stepId, _depth = 0) {
+    if (_depth > MAX_NESTING_DEPTH) throw nestingDepthError(this.planFile || `step ${this.id}`);
     // Сначала проверяем inline steps
     const idx = this._steps.findIndex(s => s.id === stepId);
     if (idx !== -1) {
-      this._steps.splice(idx, 1);
+      const [removed] = this._steps.splice(idx, 1);
       await this.save();
+      // WP-E/M7: сирота подплана — удаляем файл встраиваемого подплана
+      // удалённого шага best-effort после успешного сохранения родителя.
+      if (removed && removed.planFile) {
+        await removeSubplanFile(removed.planFile);
+      }
       return true;
     }
 
     // Рекурсивный поиск в inline подшагах
     for (const step of this._steps) {
-      const removed = await step.removeStep(stepId);
+      const removed = await step.removeStep(stepId, _depth + 1);
       if (removed) return true;
     }
 
@@ -131,10 +143,11 @@ export class PlanStep {
     let plan = await this.plan();
     if (plan) {
       try {
-        await plan.removeStep(stepId);
-        return true;
+        return await plan.removeStep(stepId, _depth + 1);
       } catch (e) {
-        // Шаг не найден в embedded plan
+        // Шаг не найден в embedded plan — нормальный ход поиска.
+        // WP-E/M7: раньше глоталось пустым catch; логируем на debug-уровне.
+        getLogger().debug(`[step] Шаг ${stepId} не найден в подплане ${this.planFile}: ${e.message}`);
       }
     }
 
@@ -158,10 +171,12 @@ export class PlanStep {
 
   /**
    * Сбросить кэш загруженного встроенного подплана.
+   * @param {number} [_depth] Внутренний счётчик глубины (guard циклов planFile, WP-E/M2).
    */
-  resetCache() {
+  resetCache(_depth = 0) {
+    if (_depth > MAX_NESTING_DEPTH) throw nestingDepthError(this.planFile || `step ${this.id}`);
     if (this._plan) {
-      this._plan.resetCache();
+      this._plan.resetCache(_depth + 1);
     }
     this._plan = null;
   }
@@ -173,10 +188,12 @@ export class PlanStep {
         // внутри vitest создаётся ВТОРОЙ экземпляр модуля planmanager.js со
         // своим singleton и пустым кэшем — подплан загружался устаревшим
         // объектом с диска. Dynamic import использует тот же module graph.
-        const { default: pm } = await import('./planmanager.js');
-        this._plan = await pm.loadPlanByFile(this.planFile);
+        // WP-E: берём именованный класс + явный getInstance() вместо
+        // default-экспорта (меньше «магии» на границе модулей).
+        const { PlanManager } = await import('./planmanager.js');
+        this._plan = await PlanManager.getInstance().loadPlanByFile(this.planFile);
       } catch (e) {
-        console.error(`[step] Error loading embedded plan for step ${this.id}:`, e);
+        getLogger().error(`[step] Ошибка загрузки встроенного подплана для шага ${this.id} (${this.planFile}):`, e);
       }
     }
     return this._plan;
@@ -254,7 +271,11 @@ export class PlanStep {
     };
   }
 
-  async detailed() {
+  /**
+   * @param {number} [_depth] Внутренний счётчик глубины (guard циклов planFile, WP-E/M2).
+   */
+  async detailed(_depth = 0) {
+    if (_depth > MAX_NESTING_DEPTH) throw nestingDepthError(this.planFile || `step ${this.id}`);
     let plan = await this.plan();
     const subSteps = plan ? plan.steps : this._steps;
     return {
@@ -264,7 +285,7 @@ export class PlanStep {
       taskFiles: this.taskFiles,
       resultsFiles: this.resultsFiles,
       status: this.status,
-      steps: await Promise.all(subSteps.map(async s => s.detailed()))
+      steps: await Promise.all(subSteps.map(async s => s.detailed(_depth + 1)))
     };
   }
 
@@ -298,9 +319,11 @@ export class PlanStep {
    * Подсчитать количество шагов с указанным статусом (включая вложенные).
    * Если status не указан — вернуть общее количество всех шагов.
    * @param {StepStatus} [status] - статус для фильтрации
+   * @param {number} [_depth] Внутренний счётчик глубины (guard циклов planFile, WP-E/M2).
    * @returns {Promise<number>} количество шагов
    */
-  async countSteps(status) {
+  async countSteps(status, _depth = 0) {
+    if (_depth > MAX_NESTING_DEPTH) throw nestingDepthError(this.planFile || `step ${this.id}`);
     let counter = 0;
 
     // Считаем себя, если статус совпадает (или считаем всегда, если status не определён)
@@ -311,11 +334,11 @@ export class PlanStep {
     const plan = await this.plan();
     if (plan) {
       // Если есть встроенный подплан — считаем его шаги через план
-      counter += await plan.countSteps(status);
+      counter += await plan.countSteps(status, _depth + 1);
     } else {
       // Иначе рекурсивно считаем inline-шаги
       for (const step of this._steps) {
-        counter += await step.countSteps(status);
+        counter += await step.countSteps(status, _depth + 1);
       }
     }
 

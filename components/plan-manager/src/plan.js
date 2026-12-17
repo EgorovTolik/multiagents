@@ -10,18 +10,36 @@ import { join, dirname, resolve } from 'path';
 import { randomUUID } from 'crypto';
 import { AsyncLocalStorage } from 'async_hooks';
 import { PlanStep } from './planstep.js';
+import { getLogger } from './logger.js';
+
+// WP-E/M2: предел глубины рекурсивных обходов (countSteps/detailed/findStepById/
+// removeStep/resetCache). Циклы planFile A→B→A раньше ловились только stack
+// overflow; теперь — явная ошибка с именем узла.
+export const MAX_NESTING_DEPTH = 100;
+
+/** @internal Явная ошибка превышения глубины (возможный цикл planFile). */
+export function nestingDepthError(where) {
+  return new Error(
+    `[plan] Превышен предел вложенности (${MAX_NESTING_DEPTH}) при обходе ${where} — возможен цикл planFile (A→B→A)`
+  );
+}
+
+// WP-E/M6: версия схемы JSON-плана. Точка миграции — migratePlanSchema()
+// в planmanager.js (применяется при загрузке); текущие файлы v0 (без поля
+// version) считаются формой v1 — данные не менялись, добавлено только поле.
+export const PLAN_SCHEMA_VERSION = 1;
 
 // Типы статусов (JSDoc)
 /** @typedef {'planning'|'approved'|'executing'|'completed'|'archived'} PlanStatus */
 
-/** @returns {number} Тайм-аут захвата лока (мс). Переопределяется env PLAN_MANAGER_LOCK_TIMEOUT_MS. */
-function lockTimeoutMs() {
+/** @internal @returns {number} Тайм-аут захвата лока (мс). Переопределяется env PLAN_MANAGER_LOCK_TIMEOUT_MS. */
+export function lockTimeoutMs() {
   const v = Number(process.env.PLAN_MANAGER_LOCK_TIMEOUT_MS);
   return Number.isFinite(v) && v > 0 ? v : 5000;
 }
 
-/** @returns {number} TTL «протухшего» file-lock'а (мс). Env PLAN_MANAGER_LOCK_STALE_MS. */
-function lockStaleMs() {
+/** @internal @returns {number} TTL «протухшего» file-lock'а (мс). Env PLAN_MANAGER_LOCK_STALE_MS. */
+export function lockStaleMs() {
   const v = Number(process.env.PLAN_MANAGER_LOCK_STALE_MS);
   return Number.isFinite(v) && v > 0 ? v : 30000;
 }
@@ -43,10 +61,16 @@ const TIMEOUT_MARK = Symbol('lock-timeout');
  * Reentrant: если текущая async-цепочка уже держит этот лок — просто вызываем fn.
  * При ожидании дольше lockTimeoutMs() — явная ошибка с именем ключа (файла),
  * а не вечное ожидание.
+ * WP-E/M8: при тайм-ауте ожидания слот освобождаем НЕ сразу, а отложенно —
+ * когда фактический держатель завершится. Иначе следующий ждающий входил внутрь
+ * ещё работающего держателя (два конкурентных писателя в мьютексе). Цена:
+ * если держатель зависает навсегда, очередь замирает — это предпочтительнее
+ * тихой гонки; сам file-lock внутри _saveLocked имеет собственный тайм-аут.
  * @param {string} key
  * @param {() => any} fn
+ * @internal Экспортирован для тестов конкурентности.
  */
-async function runExclusive(key, fn) {
+export async function runExclusive(key, fn) {
   const ctx = lockContext.getStore();
   if (ctx && ctx.has(key)) return fn();
 
@@ -67,10 +91,16 @@ async function runExclusive(key, fn) {
   clearTimeout(timer);
 
   if (raced === TIMEOUT_MARK) {
-    // Освобождаем очередь от себя, чтобы следующие ждавшие не зависли,
-    // и сообщаем вызывающему, какой файл занят и слишком долго.
-    releaseTurn();
-    if (lockChains.get(key) === turn) lockChains.delete(key);
+    // WP-E/M8: свой слот освобождаем отложенно — только когда prev
+    // (держатель либо предыдущий освободившийся ждающий) зарезолвится.
+    // Моментальный releaseTurn() пропустил бы следующего ждавшего внутрь
+    // ещё работающего держателя. Очередь при этом не рвём: tail остаётся
+    // нашим turn, чтобы последующие ждавшие встали за нами, а не в обход.
+    const freeSlot = () => {
+      releaseTurn();
+      if (lockChains.get(key) === turn) lockChains.delete(key);
+    };
+    prev.then(freeSlot, freeSlot);
     throw new Error(`[plan] Lock timeout after ${lockTimeoutMs()}ms on "${key}" — another writer holds it (stuck or slow)`);
   }
 
@@ -86,17 +116,25 @@ async function runExclusive(key, fn) {
 // WP-9: open(path, 'wx') — атомарный create; EEXIST → retry с интервалом до
 // тайм-аута; «протухший» лок (старше lockStaleMs) отбирается принудительно.
 // Без новых npm-зависимостей.
-async function acquireFileLock(lockPath, timeoutMs, staleAfterMs) {
+
+/**
+ * Захватить file-lock (создание атомарного lockfile с retry и отбором stale).
+ * @internal @returns {Promise<string>} Токен владельца для releaseFileLock().
+ */
+export async function acquireFileLock(lockPath, timeoutMs, staleAfterMs) {
   const deadline = Date.now() + timeoutMs;
+  // WP-E/M3: токен владельца — pid + случайный uuid. Пишется в лок-файл;
+  // releaseFileLock() удалит файл только если токен совпал.
+  const token = `${process.pid}:${randomUUID()}`;
   for (;;) {
     try {
       const fh = await open(lockPath, 'wx');
       try {
-        await fh.writeFile(`${process.pid}\n`, 'utf-8');
+        await fh.writeFile(`${token}\n`, 'utf-8');
       } finally {
         await fh.close();
       }
-      return;
+      return token;
     } catch (err) {
       if (err.code !== 'EEXIST') throw err;
       // Протухший лок (держатель умер) — отбираем и повторяем попытку
@@ -115,10 +153,57 @@ async function acquireFileLock(lockPath, timeoutMs, staleAfterMs) {
   }
 }
 
-async function releaseFileLock(lockPath) {
-  await unlink(lockPath).catch(err => {
-    console.warn(`[plan] Failed to release lock "${lockPath}":`, err.message);
-  });
+/**
+ * @internal Отпустить file-lock (WP-E/M3): удаляет файл ТОЛЬКО если он всё
+ * ещё наш. Если лок «протух» и был отобран другим процессом (перезаписан его
+ * токеном), чужой свежий лок трогать нельзя — иначе два писателя окажутся
+ * внутри одного лока.
+ * @param {string} lockPath
+ * @param {string} [token] Токен, возвращённый acquireFileLock(). Без токена —
+ *   только best-effort удаление (старое поведение, для совместимости).
+ */
+export async function releaseFileLock(lockPath, token) {
+  let current;
+  try {
+    current = await readFile(lockPath, 'utf-8');
+  } catch (err) {
+    if (err.code !== 'ENOENT') {
+      getLogger().warn(`[plan] Не удалось прочитать лок "${lockPath}" перед освобождением:`, err);
+    }
+    return; // лок уже отсутствует — удалять нечего
+  }
+  if (!token) {
+    // Совместимость: вызов без токена — старое безусловное удаление.
+    await unlink(lockPath).catch(err => {
+      getLogger().warn(`[plan] Не удалось освободить лок "${lockPath}":`, err);
+    });
+    return;
+  }
+  if (current.trim() === String(token).trim()) {
+    await unlink(lockPath).catch(err => {
+      getLogger().warn(`[plan] Не удалось освободить лок "${lockPath}":`, err);
+    });
+  } else {
+    getLogger().warn(
+      `[plan] Лок "${lockPath}" НЕ удалён при release: токен владельца не совпал ` +
+      `(лока был отобран как stale и перезаписан другим процессом)`
+    );
+  }
+}
+
+/**
+ * @internal Best-effort удаление файла подплана-сироты (WP-E/M7): вызывается
+ * после успешного удаления шага с planFile. .lock намеренно не трогаем — им
+ * может владеть конкурентный писатель. Ошибки логируются, не бросаются.
+ * @param {string} planFile
+ */
+export async function removeSubplanFile(planFile) {
+  try {
+    await unlink(planFile, { force: true });
+    await unlink(`${planFile}.prev`, { force: true }).catch(() => {});
+  } catch (err) {
+    getLogger().warn(`[plan] Не удалось удалить файл подплана-сироты "${planFile}":`, err);
+  }
 }
 
 /**
@@ -145,6 +230,11 @@ export class Plan {
     this.status = data.status || 'planning';
     this.steps = data.steps || [];
     this.filePath = data.filePath || null;
+    // WP-E/M6: версия схемы JSON (см. PLAN_SCHEMA_VERSION / migratePlanSchema).
+    this.version = Number.isInteger(data.version) && data.version > 0 ? data.version : PLAN_SCHEMA_VERSION;
+    // WP-E/M4: снапшот {mtimeMs, size} файла на момент загрузки — для
+    // проверки устаревания кэша в PlanManager (re-read-before-save).
+    this._diskSnapshot = null;
   }
 
   /**
@@ -193,6 +283,7 @@ export class Plan {
    */
   toJSON() {
     return {
+      version: this.version,
       id: this.id,
       title: this.title,
       description: this.description,
@@ -203,15 +294,20 @@ export class Plan {
     };
   }
 
-  async detailed() {
+  /**
+   * @param {number} [_depth] Внутренний счётчик глубины (guard циклов planFile).
+   */
+  async detailed(_depth = 0) {
+    if (_depth > MAX_NESTING_DEPTH) throw nestingDepthError(this.filePath || `plan ${this.id}`);
     return {
+      version: this.version,
       id: this.id,
       title: this.title,
       description: this.description,
       createdBy: this.createdBy,
       createdAt: this.createdAt,
       status: this.status,
-      steps: await Promise.all(this.steps.map(async s => s.detailed()))
+      steps: await Promise.all(this.steps.map(async s => s.detailed(_depth + 1)))
     };
   }
 
@@ -252,7 +348,7 @@ export class Plan {
 
     await mkdir(dirname(filePath), { recursive: true });
 
-    await acquireFileLock(lockFilePath, lockTimeoutMs(), lockStaleMs());
+    const lockToken = await acquireFileLock(lockFilePath, lockTimeoutMs(), lockStaleMs());
     try {
       let renamed = false;
       try {
@@ -263,6 +359,16 @@ export class Plan {
         const verifyContent = await readFile(tempFilePath, 'utf-8');
         JSON.parse(verifyContent);
 
+        // WP-E/M6: fsync временного файла ДО rename — к моменту атомарной
+        // замены данные гарантированно на диске (иначе после падения питания
+        // rename может оставить файл нулевой длины).
+        const syncFh = await open(tempFilePath, 'r+');
+        try {
+          await syncFh.sync();
+        } finally {
+          await syncFh.close();
+        }
+
         // 4. Резервная копия ТЕКУЩЕЙ версии — copy, а не rename: основной
         //    файл физически не двигается до успешного финального rename.
         //    Стариый .prev затирается (rm force = без existsSync-гонки).
@@ -271,7 +377,8 @@ export class Plan {
             await rm(backupFilePath, { force: true });
             await copyFile(filePath, backupFilePath);
           } catch (backupErr) {
-            console.warn(`[plan] Failed to create backup for ${this.id}:`, backupErr.message);
+            // WP-E: полный объект ошибки (со стеком), а не только message.
+            getLogger().warn(`[plan] Не удалось создать бэкап для плана ${this.id} (${filePath}):`, backupErr);
           }
         }
 
@@ -290,11 +397,12 @@ export class Plan {
       // сохранений. (Fallback остаётся лишь для окна между copy и rename.)
       if (fs.existsSync(backupFilePath)) {
         await unlink(backupFilePath).catch(err => {
-          console.warn(`[plan] Failed to remove stale backup "${backupFilePath}":`, err.message);
+          getLogger().warn(`[plan] Не удалось удалить устаревший бэкап "${backupFilePath}":`, err);
         });
       }
     } finally {
-      await releaseFileLock(lockFilePath);
+      // WP-E/M3: освобождаем лок с проверкой владельца (токен).
+      await releaseFileLock(lockFilePath, lockToken);
     }
   }
 
@@ -377,8 +485,20 @@ export class Plan {
    */
   async addPlan(plan, index) {
     return runExclusive(this._lockKey(), async () => {
-      // Сохраняем подплан в файл
-      const planFile = join(this.plansDir, `${plan.id}.json`);
+      // WP-E/M1: реально сохраняем подплан на диск. Раскладка согласована с
+      // PlanManager: если у подплана уже есть filePath (создан через
+      // PlanManager.createPlan) — используем его как есть; иначе кладём в
+      // <dir родителя>/subplans/<id>.json — отдельную поддиректорию, чтобы
+      // подплан НЕ коллизировал с корневыми планами контекста
+      // (<ctx>/plans/*.json, которые перечисляет listPlans).
+      let planFile = plan.filePath;
+      if (!planFile) {
+        const subplansDir = join(this.plansDir, 'subplans');
+        await mkdir(subplansDir, { recursive: true });
+        planFile = join(subplansDir, `${plan.id}.json`);
+        plan.filePath = planFile;
+        await plan.save();
+      }
 
       // Создаём шаг для встроенного плана
       const newStep = new PlanStep({
@@ -400,6 +520,10 @@ export class Plan {
     });
   }
 
+  // TODO(deferred): стейт-машина статусов шагов/плана НЕ реализована — здесь
+  // принимается любой валидный статус без проверки допустимости перехода
+  // (planning→approved→executing→completed...). Официальный долг записан в
+  // todo/deferred-observations.md и секции WP-E/WP-D плана ревью.
   /**
    * Обновить статус шага (рекурсивно для вложенных планов).
    * @param {string} stepId - ID шага
@@ -433,15 +557,17 @@ export class Plan {
   /**
    * Найти шаг по ID (включая вложенные подпланы).
    * @param {string} stepId
+   * @param {number} [_depth] Внутренний счётчик глубины (guard циклов planFile).
    * @returns {Promise<PlanStep|null>}
    */
-  async findStepById(stepId) {
+  async findStepById(stepId, _depth = 0) {
+    if (_depth > MAX_NESTING_DEPTH) throw nestingDepthError(this.filePath || `plan ${this.id}`);
     for (const step of this.steps) {
       step.parentPlan = this;
       if (step.id === stepId) return step;
     }
     for (const step of this.steps) {
-      const nested = await step.findStepById(stepId);
+      const nested = await step.findStepById(stepId, _depth + 1);
       if (nested) return nested;
     }
     return null;
@@ -451,18 +577,29 @@ export class Plan {
    * Удалить шаг и все его подзадачи.
    * @param {string} stepId - ID шага
    */
-  async removeStep(stepId) {
+  /**
+   * @param {string} stepId
+   * @param {number} [_depth] Внутренний счётчик глубины (guard циклов planFile).
+   */
+  async removeStep(stepId, _depth = 0) {
+    if (_depth > MAX_NESTING_DEPTH) throw nestingDepthError(this.filePath || `plan ${this.id}`);
     return runExclusive(this._lockKey(), async () => {
       const idx = this.steps.findIndex(s => s.id === stepId);
       if (idx !== -1) {
-        this.steps.splice(idx, 1);
+        const [removed] = this.steps.splice(idx, 1);
         await this.save();
+        // WP-E/M7: сирота подплана — файл встраиваемого подплана удалённого
+        // шага больше никому не нужен; удаляем best-effort ПОСЛЕ успешного
+        // сохранения родителя (при ошибке save шаг останется и на диске).
+        if (removed && removed.planFile) {
+          await removeSubplanFile(removed.planFile);
+        }
         return;
       }
 
       // Поиск в подшагах всех шагов
       for (const step of this.steps) {
-        const removed = await step.removeStep(stepId);
+        const removed = await step.removeStep(stepId, _depth + 1);
         if (removed) {
           return;
         }
@@ -553,10 +690,12 @@ export class Plan {
 
   /**
    * Сбросить кэш вложенных планов.
+   * @param {number} [_depth] Внутренний счётчик глубины (guard циклов planFile).
    */
-  resetCache() {
+  resetCache(_depth = 0) {
+    if (_depth > MAX_NESTING_DEPTH) throw nestingDepthError(this.filePath || `plan ${this.id}`);
     for (const step of this.steps) {
-      step.resetCache();
+      step.resetCache(_depth + 1);
     }
   }
 
@@ -579,13 +718,15 @@ export class Plan {
    * Подсчитать количество шагов с указанным статусом (включая вложенные).
    * Если status не указан — вернуть общее количество всех шагов.
    * @param {StepStatus} [status] - статус для фильтрации
+   * @param {number} [_depth] Внутренний счётчик глубины (guard циклов planFile).
    * @returns {Promise<number>} количество шагов
    */
-  async countSteps(status) {
+  async countSteps(status, _depth = 0) {
+    if (_depth > MAX_NESTING_DEPTH) throw nestingDepthError(this.filePath || `plan ${this.id}`);
     let counter = 0;
 
     for (const step of this.steps) {
-      counter += await step.countSteps(status);
+      counter += await step.countSteps(status, _depth + 1);
     }
 
     return counter;

@@ -632,7 +632,7 @@ describe('PlanManager', () => {
       expect(rawJson.steps[0].plan).toBeUndefined();
     });
 
-    it('Удаление шага с встроенным подпланом сохраняет файл для истории', async () => {
+    it('Удаление шага с встроенным подпланом удаляет файл подплана-сироты (WP-E/M7)', async () => {
       // Создаём основной план
       const mainPlan = await planManager.createPlan(testCtxId, { title: 'Main Plan', createdBy: 'user' });
       const stepWithSubplan = await mainPlan.addStep('Шаг с подпланом');
@@ -651,8 +651,11 @@ describe('PlanManager', () => {
       // Удаляем шаг с встроенным подпланом
       await mainPlan.removeStep(stepWithSubplan.id);
 
-      // Файл подплана должен остаться для истории (orphan-файл)
-      expect(existsSync(subplanFilePath)).toBe(true);
+      // WP-E/M7 (смена семантики относительно ранней версии теста «для истории»):
+      // сироты подпланов больше не копятся — файл подплана удалённого шага
+      // удаляется best-effort вместе с шагом. Удаление самого подплана из
+      // listPlans — осознанное следствие (он был доступен только через шаг).
+      expect(existsSync(subplanFilePath)).toBe(false);
     });
 
     it('add_subtask к шагу с подпланом не создаёт split-brain (прогресс корректный)', async () => {

@@ -24,6 +24,8 @@ export interface DetailedStep {
 
 /** Форма detailed() плана. */
 export interface DetailedPlan {
+  /** Версия схемы JSON-плана (WP-E/M6; текущая — 1). */
+  version?: number;
   id: string;
   title: string;
   description?: string;
@@ -32,6 +34,20 @@ export interface DetailedPlan {
   status: PlanStatus;
   steps: DetailedStep[];
 }
+
+/** Логгер-обработчики компонента (setLogger/getLogger, WP-E/M6). */
+export interface LoggerSink {
+  debug(...args: unknown[]): void;
+  info(...args: unknown[]): void;
+  warn(...args: unknown[]): void;
+  error(...args: unknown[]): void;
+}
+
+/** Текущий логгер компонента (сообщения идут в console по умолчанию). */
+export declare function getLogger(): LoggerSink;
+
+/** Подменить обработчики логгера (частично или полностью). Возвращает итоговый логгер. */
+export declare function setLogger(overrides?: Partial<LoggerSink>): LoggerSink;
 
 /** Элемент списка планов (listPlans читает только заголовки с диска). */
 export interface PlanItem {
@@ -67,12 +83,13 @@ declare class PlanStep {
 
   /** Все подшаги: inline (_steps) или из встроенного подплана. */
   steps(): Promise<PlanStep[]>;
-  findStepById(stepId: string): Promise<PlanStep | null>;
+  /** _depth — внутренний счётчик глубины (guard циклов planFile, WP-E/M2). */
+  findStepById(stepId: string, _depth?: number): Promise<PlanStep | null>;
   addStep(task?: string, index?: number): Promise<PlanStep>;
-  removeStep(stepId: string): Promise<boolean>;
+  removeStep(stepId: string, _depth?: number): Promise<boolean>;
   setPlanFile(path: string): Promise<void>;
   setPlan(plan: Plan): Promise<void>;
-  resetCache(): void;
+  resetCache(_depth?: number): void;
   /** Встроенный подплан (ленивая загрузка по planFile) или null. */
   plan(): Promise<Plan | null>;
   attachTaskFile(filePath: string): void;
@@ -83,10 +100,12 @@ declare class PlanStep {
   detailed(): Promise<DetailedStep>;
   save(): Promise<void>;
   hasPlan(): boolean;
-  countSteps(status?: StepStatus): Promise<number>;
+  countSteps(status?: StepStatus, _depth?: number): Promise<number>;
 }
 
 declare class Plan {
+  /** Версия схемы JSON-плана (WP-E/M6; текущая — 1, проставляется при загрузке/создании). */
+  version: number;
   id: string;
   title: string;
   description?: string;
@@ -106,6 +125,7 @@ declare class Plan {
     status?: PlanStatus;
     steps?: PlanStep[];
     filePath?: string;
+    version?: number;
   });
 
   static fromJSON(data: object, filePath: string): Plan;
@@ -113,22 +133,28 @@ declare class Plan {
   isValid(): boolean;
   getValidationErrors(): Array<{ stepId?: string; error: string }>;
   toJSON(): object;
-  detailed(): Promise<DetailedPlan>;
+  /** _depth — внутренний счётчик глубины (guard циклов planFile, WP-E/M2). */
+  detailed(_depth?: number): Promise<DetailedPlan>;
   save(): Promise<void>;
   addStep(task: string, index?: number): Promise<PlanStep>;
   addSubStep(stepId: string, task: string, index?: number): Promise<PlanStep>;
+  /**
+   * Встроить подплан. WP-E/M1: если у плана нет filePath — подплан сохраняется
+   * в <dir родителя>/subplans/<id>.json (не коллидирует с корневыми планами
+   * контекста); иначе используется существующий filePath.
+   */
   addPlan(plan: Plan, index?: number): Promise<PlanStep>;
   setStepStatus(stepId: string, status: StepStatus): Promise<void>;
   setStepTask(stepId: string, task: string): Promise<void>;
-  findStepById(stepId: string): Promise<PlanStep | null>;
-  removeStep(stepId: string): Promise<void>;
+  findStepById(stepId: string, _depth?: number): Promise<PlanStep | null>;
+  removeStep(stepId: string, _depth?: number): Promise<void>;
   attachTaskFile(stepId: string, filePath: string): Promise<void>;
   attachResultFile(stepId: string, filePath: string): Promise<void>;
   setPlan(stepId: string, subplanPathOrObject: string | Plan): Promise<void>;
   /** Общий прогресс с учётом вложенных шагов. */
   getOverallProgress(): Promise<{ done: number; total: number; percent: number }>;
-  resetCache(): void;
-  countSteps(status?: StepStatus): Promise<number>;
+  resetCache(_depth?: number): void;
+  countSteps(status?: StepStatus, _depth?: number): Promise<number>;
   /** Директория планов (из filePath). Getter бросает, если filePath не задан. */
   readonly plansDir: string;
 }
@@ -138,15 +164,30 @@ declare class PlanManager {
   /** Корневая директория contexts (default — эвристика от cwd, см. WP-9). */
   readonly contextsRoot: string;
 
-  static getInstance(): PlanManager;
+  /**
+   * Singleton. Опции учитываются только при ПЕРВОМ создании; повторный вызов
+   * с другим contextsRoot игнорируется с предупреждением (WP-E/M7).
+   */
+  static getInstance(options?: { contextsRoot?: string }): PlanManager;
 
   plansDirFor(ctxId: string): string;
   createPlan(ctxId: string, params: { title: string; description?: string; createdBy: string }): Promise<Plan>;
   listPlans(ctxId: string): Promise<PlanItem[]>;
+  /** WP-E/M4: ключ кэша ctxId+planId; устаревший кэш (файл изменён externally) перечитывается с диска. */
   loadPlan(ctxId: string, planId: string): Promise<Plan | null>;
-  getCachedPlan(planId: string): Plan | null;
-  removeCachedPlan(planId: string): void;
+  /** Без ctxId — legacy-поиск по planId во всех контекстах (первый найденный). */
+  getCachedPlan(planId: string, ctxId?: string): Plan | null;
+  /** Без ctxId удаляются все записи кэша с этим planId (legacy-поведение). */
+  removeCachedPlan(planId: string, ctxId?: string): void;
   loadPlanByFile(filePath: string): Promise<Plan | null>;
 }
 
+/**
+ * Default-экспорт: singleton PlanManager, создаваемый при импорте пакета
+ * (contextsRoot от cwd/env — см. WP-E/M7). Для изолированных экземпляров —
+ * new PlanManager({ contextsRoot }).
+ */
+declare const defaultPlanManager: PlanManager;
+
 export { PlanManager, Plan, PlanStep };
+export default defaultPlanManager;
