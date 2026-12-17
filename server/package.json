@@ -13,7 +13,7 @@
     "test:run": "vitest run"
   },
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "latest",
+    "@earendil-works/pi-coding-agent": "^1.10.0",
     "archiver": "^8.0.0",
     "express": "^4.21.0",
     "typebox": "^1.1.38",
