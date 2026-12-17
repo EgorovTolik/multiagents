@@ -44,10 +44,19 @@ describe("isBlockedIp — SSRF block-list (table-driven)", () => {
     ["fec0::1", true, "fe80::/10 (site-local)"],
     ["2001:4860:4860::8888", false, "публичный v6"],
     ["::", true, "unspecified"],
-    // v4-mapped
+    // v4-mapped (dotted)
     ["::ffff:10.0.0.1", true, "mapped private"],
     ["::ffff:169.254.169.254", true, "mapped metadata"],
     ["::ffff:8.8.8.8", false, "mapped публичный"],
+    // WP-R1a (re-review): hex-mapped ::ffff:X:X — форма, в которую WHATWG URL
+    // нормализует [::ffff:169.254.169.254] → [::ffff:a9fe:a9fe]
+    ["::ffff:a9fe:a9fe", true, "hex-mapped metadata 169.254.169.254"],
+    ["::ffff:0a00:0001", true, "hex-mapped 10.0.0.1"],
+    ["::ffff:c0a8:0101", true, "hex-mapped 192.168.1.1"],
+    ["::FFFF:A9FE:A9FE", true, "hex-mapped, верхний регистр групп"],
+    ["::Ffff:a9Fe:A9Fe", true, "hex-mapped, смешанный регистр"],
+    ["::ffff:0808:0808", false, "hex-mapped публичный 8.8.8.8"],
+    ["[::ffff:a9fe:a9fe]", true, "hex-mapped в скобках (вид из hostname)"],
   ];
   for (const [ip, expected, label] of cases) {
     it(`${ip} → ${expected ? "BLOCKED" : "allowed"} (${label})`, () => {
@@ -91,6 +100,52 @@ describe("validateProviderUrl — валидация url провайдеров"
 
   it("публичный url (literal IP) — ок", async () => {
     expect((await validateProviderUrl("https://93.184.216.34/v1")).ok).toBe(true);
+  });
+
+  // WP-R1a (re-review): hex-mapped literal-IP хост — форма после нормализации WHATWG URL
+  it("hex-mapped IPv6 literal: metadata/10.x/192.168 блокируются, публичный — ок", async () => {
+    const meta = await validateProviderUrl("http://[::ffff:a9fe:a9fe]/latest/meta-data");
+    expect(meta.ok).toBe(false);
+    expect(meta.reason).toContain("SSRF");
+    // верхний регистр (реальная нормализация URL)
+    const upper = await validateProviderUrl("http://[::FFFF:A9FE:A9FE]");
+    expect(upper.ok).toBe(false);
+    expect((await validateProviderUrl("http://[::ffff:0a00:0001]:8080")).ok).toBe(false);
+    expect((await validateProviderUrl("http://[::ffff:c0a8:0101]:8080")).ok).toBe(false);
+    // смешанный регистр
+    expect((await validateProviderUrl("http://[::Ffff:a9Fe:A9Fe]")).ok).toBe(false);
+    // публичный hex-mapped — разрешён
+    expect((await validateProviderUrl("http://[::ffff:0808:0808]/v1")).ok).toBe(true);
+  });
+
+  // WP-R1a (re-review D2): mixed-DNS — один public + один private был дырой под every-blocked
+  it("DNS mixed: public+private → reject (D2), порядок не важен", async () => {
+    const mixed1 = async () => [
+      { address: "93.184.216.34" },
+      { address: "192.168.1.10" },
+    ];
+    const mixed2 = async () => [
+      { address: "10.0.0.5" },
+      { address: "8.8.8.8" },
+    ];
+    const v1 = await validateProviderUrl("http://prov.example.com", { lookup: mixed1 });
+    expect(v1.ok).toBe(false);
+    expect(v1.reason).toContain("SSRF");
+    expect((await validateProviderUrl("http://prov.example.com", { lookup: mixed2 })).ok).toBe(false);
+  });
+
+  // WP-R1a (re-review D2): loopback по политике разрешён — *.local → только 127.x больше не «SSRF»
+  it("DNS loopback-only домен (*.local → 127.x) → allow; loopback+public → allow", async () => {
+    const localLookup = async () => [{ address: "127.0.0.1" }];
+    expect((await validateProviderUrl("http://mybox.local:44221/v1", { lookup: localLookup })).ok).toBe(true);
+    const v6Loop = async () => [{ address: "::1" }];
+    expect((await validateProviderUrl("http://mybox.local:44221/v1", { lookup: v6Loop })).ok).toBe(true);
+    // loopback + публичный — оба allowed
+    const loopAndPublic = async () => [
+      { address: "127.0.0.1" },
+      { address: "93.184.216.34" },
+    ];
+    expect((await validateProviderUrl("http://dual.example", { lookup: loopAndPublic })).ok).toBe(true);
   });
 
   it("DNS: приватные адреса → блок; публичные → ок; NXDOMAIN → пропуск", async () => {

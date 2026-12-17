@@ -13,7 +13,9 @@
  * - заблокированы: private (10/8, 172.16/12, 192.168/16), link-local (169.254/16 —
  *   включая metadata 169.254.169.254), fc00::/7, fe80::/10, 0/8, multicast/reserved;
  *   публичные unicast-адреса — разрешены;
- * - DNS: имя резолвится при валидации; если все адреса заблокированы → 400.
+ * - DNS: имя резолвится при валидации; url разрешён, только если ВСЕ resolved-адреса
+ *   allowed (allowed = loopback ИЛИ non-blocked), т.е. любой один blocked-
+ *   non-loopback адрес отклоняет url — re-review D2 (единое правило).
  *   Нерезолвящееся имя пропускается (provider может появиться позже) — см. ограничение.
  *
  * ОГРАНИЧЕНИЯ (задокументированы осознанно):
@@ -49,6 +51,34 @@ function parseIPv4(ip: string): [number, number, number, number] | null {
   return octets as [number, number, number, number];
 }
 
+/**
+ * WP-R1a (re-review): форма ::ffff:X:X (две 16-бит hex-группы, регистр любой) раскодируется
+ * в dotted-quad. WHATWG URL нормализует [::ffff:169.254.169.254] → [::ffff:a9fe:a9fe],
+ * поэтому dotted-regex её не ловит. Возвращает null, если строка не hex-mapped.
+ */
+function parseHexMappedIPv4(ip: string): [number, number, number, number] | null {
+  // допускаем оборачивающие скобки — hostname вида [::ffff:X:X] из URL
+  const m = /^\[?::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})\]?$/i.exec(ip);
+  if (!m) return null;
+  const g1 = parseInt(m[1], 16);
+  const g2 = parseInt(m[2], 16);
+  return [(g1 >> 8) & 0xff, g1 & 0xff, (g2 >> 8) & 0xff, g2 & 0xff];
+}
+
+/** Блок-лист диапазонов для v4-адреса (общий для literal и декодированного ::ffff:X:X). */
+function blockedIPv4Range(v4: [number, number, number, number]): boolean {
+  const [a, b] = v4;
+  if (a === 0) return true; // 0/8 (включая 0.0.0.0)
+  if (a === 10) return true; // 10/8 private
+  if (a === 127) return true; // loopback (отдельно разрешён через isLoopbackIp до вызова)
+  if (a === 169 && b === 254) return true; // link-local 169.254/16 (metadata)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16/12 private
+  if (a === 192 && b === 168) return true; // 192.168/16 private
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64/10
+  if (a >= 224) return true; // multicast 224/4 + reserved 240/4
+  return false; // публичный unicast
+}
+
 /** Loopback-проверка по IP (v4 127/8 и v6 ::1). */
 export function isLoopbackIp(ip: string): boolean {
   const v4 = parseIPv4(ip);
@@ -62,22 +92,15 @@ export function isLoopbackIp(ip: string): boolean {
  * Разрешены только loopback и публичные unicast; всё остальное — блокируем.
  */
 export function isBlockedIp(ip: string): boolean {
-  // ::ffff:a.b.c.d (mapped v4) → проверяем как v4
+  // WP-R1a (re-review): две v4-mapped формы — dotted-quad (::ffff:a.b.c.d) и hex-группы
+  // (::ffff:X:X, нормализованная WHATWG URL) — обе раскодируются и проверяются как v4.
   const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip);
+  const hexMapped = mapped ? null : parseHexMappedIPv4(ip.toLowerCase());
   const v4addr = mapped ? mapped[1] : ip;
 
-  const v4 = parseIPv4(v4addr);
+  const v4 = parseIPv4(v4addr) ?? hexMapped;
   if (v4) {
-    const [a, b] = v4;
-    if (a === 0) return true; // 0/8 (включая 0.0.0.0)
-    if (a === 10) return true; // 10/8 private
-    if (a === 127) return true; // loopback (отдельно разрешён через isLoopbackIp до вызова)
-    if (a === 169 && b === 254) return true; // link-local 169.254/16 (metadata)
-    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16/12 private
-    if (a === 192 && b === 168) return true; // 192.168/16 private
-    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64/10
-    if (a >= 224) return true; // multicast 224/4 + reserved 240/4
-    return false; // публичный unicast
+    return blockedIPv4Range(v4);
   }
 
   // IPv6
@@ -190,7 +213,14 @@ export async function validateProviderUrl(
       },
     );
   });
-  if (outcome !== "skip" && outcome.length > 0 && outcome.every((a) => isBlockedIp(a.address))) {
+  // re-review D2: единое правило — url разрешён, только если ВСЕ resolved-адреса
+  // allowed (allowed = loopback ИЛИ non-blocked); один blocked-non-loopback адрес отклоняет.
+  // (Раньше было every-blocked: host с одним public + одним private проходил.)
+  // Loopback--only домен (например *.local → 127.x) — по политике разрешён.
+  const anyBlockedNonLoopback =
+    outcome !== "skip" &&
+    outcome.some((a) => isBlockedIp(a.address) && !isLoopbackIp(a.address));
+  if (anyBlockedNonLoopback) {
     return { ok: false, reason: `SSRF: host «${hostname}» резолвится в приватные/link-local адреса` };
   }
   return { ok: true, url: rawUrl.trim() };
