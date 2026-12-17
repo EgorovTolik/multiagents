@@ -742,6 +742,225 @@ export class Plan {
     return false;
   }
 
+  // --- WP-R3c (rerun #9 / решение D4): транзакционный батч правок ---
+
+  /**
+   * Применить батч правок ТРАНЗАКЦИОННО: все операции ({title, description,
+   * status, statusUpdates[], addStep, removeStep[]}) выполняются под ОДНИМ
+   * exclusive-локом плана и завершаются ОДНИМ сохранением на каждый затронутый
+   * файл:
+   *  - успех → ровно один save корневого плана (+ по одному на каждый
+   *    embedded-контейнер, мутированный батчем);
+   *  - ошибка ЛЮБОЙ операции → zero-mutation: in-memory состояние откатывается
+   *    из снапшотов, снятых до мутаций (идентичность объектов Plan сохраняется —
+   *    кэш менеджера остаётся консистентным), диск не тронут.
+   *
+   * Мотивация: старый путь PUT применял операции отдельными делегатами
+   * (setStepStatus/addStep/removeStep — каждый делал свой save), поэтому
+   * mid-sequence failure оставлял план изменённым наполовину, хотя клиент
+   * получал ошибку.
+   *
+   * Семантика removeStep (включая refscan shared-subplan'ов WP-R3a #11/D5)
+   * сохранена: сирота подплана стирается ПОСЛЕ успешных сохранений и только
+   * если на файл нет оставшихся ссылок (скан дерева после splice + внешнего
+   * дерева-владельца для удалений внутри embedded).
+   *
+   * Долг (принятый): multi-file транзакция через embedded-подпланы не
+   * атомарна между ФАЙЛАМИ — если save embedded прошёл, а save корня упал,
+   * память откатится, но файл embedded останется записанным. Кросс-файловая
+   * атомарность потребовала бы two-phase commit — вне объёма.
+   * @param {object} ops
+   * @param {string} [ops.title] - новое название (валидацией занимается вызывающий)
+   * @param {string} [ops.description]
+   * @param {PlanStatus} [ops.status]
+   * @param {Array<{stepId: string, status: StepStatus}>} [ops.statusUpdates]
+   * @param {{task: string, index?: number}} [ops.addStep]
+   * @param {string[]|string} [ops.removeStep]
+   * @returns {Promise<{addedStepId: string|null}>} id добавленного шага (или null)
+   */
+  async applyEditBatch(ops = {}) {
+    return runExclusive(this._lockKey(), () => this._applyEditBatchLocked(ops));
+  }
+
+  /**
+   * @private WP-R3c: найти шаг по id в дереве (inline/вложенные/embedded) БЕЗ
+   * сохранения, возвращая и контейнер для splice: { step, list, index, owner }.
+   * owner — Plan-владелец списка (корневой план ИЛИ embedded-подплан), нужен
+   * для dirty-tracking и refscan при удалении. Порядок обхода зеркалит
+   * findStepById (сначала прямые попадания в списке, затем inline-рекурсия,
+   * затем embedded через owner.plan()).
+   * @param {string} stepId
+   * @param {Plan|PlanStep} owner - текущий узел-владелец списка
+   * @param {number} [_depth] guard циклов planFile
+   * @returns {Promise<{step: PlanStep, list: PlanStep[], index: number, owner: Plan|PlanStep}|null>}
+   */
+  async _locateBatchTarget(stepId, owner, _depth = 0) {
+    if (_depth > MAX_NESTING_DEPTH) throw nestingDepthError(this.filePath || `plan ${this.id}`);
+    const list = owner instanceof Plan ? owner.steps : owner._steps;
+    for (let i = 0; i < list.length; i++) {
+      const step = list[i];
+      step.parentPlan = owner;
+      if (step.id === stepId) return { step, list, index: i, owner };
+    }
+    // Рекурсия по каждому элементу списка (порядок как у PlanStep.findStepById:
+    // сначала inline-дети элемента, затем его собственный embedded-подплан).
+    // БЕЗ guard'а «_steps.length > 0»: шаг с ПУСТЫМ inline-списком может нести
+    // planFile — его embedded-ветка обязана проверяться.
+    for (const step of list) {
+      const found = await this._locateBatchTarget(stepId, step, _depth + 1);
+      if (found) return found;
+    }
+    // Embedded-подплан владельца (ленивая загрузка через менеджер-владельца)
+    if (!(owner instanceof Plan) && typeof owner.hasPlan === 'function' && owner.hasPlan()) {
+      let embedded = null;
+      try {
+        embedded = await owner.plan();
+      } catch {
+        embedded = null; // best-effort: негрузящийся подплан — ветка без совпадения
+      }
+      if (embedded) {
+        const found = await this._locateBatchTarget(stepId, embedded, _depth + 1);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * @private WP-R3c: восстановить состояние плана из raw-снапшота toJSON
+   * НА МЕСТЕ (та же идентичность объекта и его запись в кэше менеджера).
+   * Шаги пересобираются через _deserializeStep — parentPlan/_ownerManager
+   * проставляются рекурсивно корректно.
+   * @param {object} raw - результат JSON round-trip toJSON()
+   */
+  _restoreInPlace(raw) {
+    this.title = raw.title;
+    this.description = raw.description;
+    this.createdBy = raw.createdBy;
+    this.createdAt = raw.createdAt;
+    this.status = raw.status;
+    this.version = raw.version ?? PLAN_SCHEMA_VERSION;
+    this.steps.length = 0;
+    for (const stepData of raw.steps || []) {
+      this.steps.push(this._deserializeStep(stepData));
+    }
+  }
+
+  /**
+   * @private WP-R3c: тело батча — уже под runExclusive(_lockKey()).
+   * фаза применения (без save'ов) + фаза сохранения — в одном try: ошибка ЛЮБОЙ
+   * фазы откатывает память из снапшотов; orphan-cleanup сирот подплана — после
+   * успешного коммита (disk уже записан, откат не нужен и вреден).
+   */
+  async _applyEditBatchLocked(ops) {
+    const updates = Array.isArray(ops.statusUpdates) ? ops.statusUpdates : [];
+    const removeIds = Array.isArray(ops.removeStep)
+      ? ops.removeStep.slice()
+      : ops.removeStep
+        ? [ops.removeStep]
+        : [];
+    const addOp = ops.addStep || null;
+
+    // Снапшоты для отката: корень + каждый затронутый embedded-контейнер
+    // (снимается ПЕРВЫМ касанием, до мутации).
+    const rawRoot = JSON.parse(JSON.stringify(this.toJSON()));
+    /** @type {Map<Plan, object>} embedded Plan -> его raw toJSON */
+    const embedSnapshots = new Map();
+    const dirtyEmbedded = new Set();
+    const touchContainer = (owner) => {
+      if (owner === this) return;
+      if (!embedSnapshots.has(owner)) {
+        embedSnapshots.set(owner, JSON.parse(JSON.stringify(owner.toJSON())));
+      }
+      dirtyEmbedded.add(owner);
+    };
+
+    let addedStepId = null;
+    /** Сироты подплана на orphan-cleanup после успеха: {planFile, owner} */
+    const orphanCandidates = [];
+
+    try {
+      // 1. Meta-поля плана
+      if (typeof ops.title === 'string') this.title = ops.title;
+      if (ops.description !== undefined) this.description = ops.description;
+      if (ops.status !== undefined) this.status = ops.status;
+
+      // 2. Статусы шагов — чистая память, без промежуточных save'ов
+      for (const u of updates) {
+        const found = await this._locateBatchTarget(u.stepId, this);
+        if (!found) throw new Error(`STEP_NOT_FOUND: ${u.stepId}`);
+        touchContainer(found.owner);
+        found.step.status = u.status;
+      }
+
+      // 3. Добавление шага — та же логика, что у addStep(), но БЕЗ save
+      if (addOp) {
+        const newStep = new PlanStep({ id: randomUUID(), task: addOp.task, status: 'pending' });
+        newStep.parentPlan = this;
+        newStep._ownerManager = this._ownerManager; // WP-R3a (#13)
+        if (
+          addOp.index !== undefined &&
+          Number.isInteger(addOp.index) &&
+          addOp.index >= 0 &&
+          addOp.index <= this.steps.length
+        ) {
+          this.steps.splice(addOp.index, 0, newStep);
+        } else {
+          this.steps.push(newStep);
+        }
+        addedStepId = newStep.id;
+      }
+
+      // 4. Удаления — splice без save; orphan-скан отложен до после успеха
+      for (const id of removeIds) {
+        const found = await this._locateBatchTarget(id, this);
+        if (!found) throw new Error(`STEP_NOT_FOUND: ${id}`);
+        touchContainer(found.owner);
+        found.list.splice(found.index, 1);
+        if (found.step.planFile) {
+          orphanCandidates.push({ planFile: found.step.planFile, owner: found.owner });
+        }
+      }
+
+      // --- Фаза сохранения: по одному save на файл (embedded → корень) ---
+      for (const p of dirtyEmbedded) await p.save();
+      await this.save();
+    } catch (e) {
+      // Zero-mutation откат: диск не тронут (save'ов ещё не было либо они
+      // ниже по стеку), память восстанавливается из снапшотов.
+      this._restoreInPlace(rawRoot);
+      for (const [plan, raw] of embedSnapshots) plan._restoreInPlace(raw);
+      throw e;
+    }
+
+    // --- Orphan-cleanup сирот подплана (WP-R3a #11/D5) — после успешного коммита.
+    // Скан ссылок зеркалит removeStep: для удалений из корня — дерево плана;
+    // для удалений из embedded — дерево самого embedded + ВНЕШНЕЕ дерево-владелец
+    // (корень), parity с PlanStep.removeStep/_ownerTreeSteps.
+    for (const cand of orphanCandidates) {
+      const resolved = resolve(cand.planFile);
+      let stillReferenced;
+      if (cand.owner === this) {
+        stillReferenced = await this._subplanStillReferenced(resolved, 0, null);
+      } else {
+        const ownerSteps = cand.owner instanceof Plan ? cand.owner.steps : [];
+        stillReferenced = await subplanFileStillReferenced(ownerSteps, resolved, 1);
+        if (!stillReferenced) {
+          stillReferenced = await subplanFileStillReferenced(this.steps, resolved, 1);
+        }
+      }
+      if (stillReferenced) {
+        getLogger().debug(
+          `[plan] WP-R3c batch: файл подплана "${cand.planFile}" НЕ удалён: на него ещё ссылается другой шаг (shared subplan)`
+        );
+      } else {
+        await removeSubplanFile(cand.planFile);
+      }
+    }
+
+    return { addedStepId };
+  }
+
   /**
    * Привязать файл задания к шагу.
    * WP-9: под тем же локом + валидация filePath.

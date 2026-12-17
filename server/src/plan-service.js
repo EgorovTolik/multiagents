@@ -188,6 +188,19 @@ export class PlanService {
   }
 
   /**
+   * WP-R3c (решение D4): транзакционное применение батча правок — все операции
+   * под одним exclusive-локом + один save на затронутый файл; ошибка любой
+   * операции → zero-mutation (откат памяти из снапшотов, диск не тронут).
+   * Делегат тонкий: логика — в Plan.applyEditBatch (компонент plan-manager).
+   * @param {import("@multiagents/plan-manager").Plan} plan
+   * @param {import("@multiagents/plan-manager").PlanEditBatchOps} ops
+   * @returns {Promise<{addedStepId: string|null}>}
+   */
+  async applyPlanEdit(plan, ops) {
+    return plan.applyEditBatch(ops);
+  }
+
+  /**
    * Встроить подплан в шаг (путь к файлу или объект Plan).
    * @param {import("@multiagents/plan-manager").Plan} plan
    * @param {string} stepId

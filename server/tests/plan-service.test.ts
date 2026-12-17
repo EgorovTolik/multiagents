@@ -8,6 +8,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { PlanService } from '../src/plan-service.js';
 
 const CTX = 'aabbccdd';
@@ -154,5 +155,38 @@ describe('PlanService — step-level делегаты (реальный API Plan
     const byFile = await svc.loadPlanByFile(filePath);
     expect(byFile).not.toBeNull();
     expect(byFile!.id).toBe(plan.id);
+  });
+});
+describe('PlanService — applyPlanEdit (WP-R3c/D4 транзакционный батч)', () => {
+  it('делегат применяет батч одним save; ошибка посередине → zero-mutation', async () => {
+    const plan = await svc.createPlan(CTX, { title: 'П', createdBy: 'u' });
+    const s1 = await svc.addStep(plan, 'A');
+    const s2 = await svc.addStep(plan, 'B');
+    const file = path.join(rootDir, CTX, 'plans', `${plan.id}.json`);
+    const before = fs.readFileSync(file, 'utf-8');
+
+    // Успех: составной батч через делегат
+    const res = await svc.applyPlanEdit(plan, {
+      title: 'Новое',
+      statusUpdates: [{ stepId: s1.id, status: 'done' }],
+      addStep: { task: 'C' },
+      removeStep: [s2.id],
+    });
+    expect(res.addedStepId).toBeTruthy();
+    const raw = JSON.parse(fs.readFileSync(file, 'utf-8'));
+    expect(raw.title).toBe('Новое');
+    expect(raw.steps).toHaveLength(2); // s1(done) + добавленный C
+
+    // Ошибка: unknown stepId в removeStep → откат, диск прежний
+    const mid = fs.readFileSync(file, 'utf-8');
+    await expect(
+      svc.applyPlanEdit(plan, {
+        title: 'Откатить',
+        statusUpdates: [{ stepId: s1.id, status: 'in_progress' }],
+        removeStep: [randomUUID()],
+      }),
+    ).rejects.toThrow(/STEP_NOT_FOUND/);
+    expect(fs.readFileSync(file, 'utf-8')).toBe(mid);
+    expect(plan.title).toBe('Новое');
   });
 });

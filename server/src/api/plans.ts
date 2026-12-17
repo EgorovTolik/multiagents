@@ -203,8 +203,15 @@ export function createPlansRouter(runner: AgentRunner, broadcast: BroadcastFn = 
    *   removeStep?: string | string[],    // stepId(ы) шагов
    * }
    * Все проверки валидности выполняются ДО мутаций (частичный апдейт при
-   * битом втором элементе списка исключён). Mutation-делегаты
-   * (setStepStatus/addStep/removeStep) сохраняют сами; meta-поля — savePlan().
+   * битом втором элементе списка исключён).
+   *
+   * WP-R3c (rerun #9 / решение D4): все мутации применяются ТРАНЗАКЦИОННО —
+   * PlanService.applyPlanEdit → Plan.applyEditBatch: один exclusive-лок +
+   * один save на затронутый файл; ошибка любой операции → zero-mutation
+   * (откат памяти из снапшотов, диск не тронут). Раньше делегаты сохраняли
+   * каждый op отдельно — mid-sequence failure оставлял план изменённым
+   * наполовину при ошибке клиенту. Broadcast plan_updated — ровно один раз
+   * после успешного применения.
    */
   router.put("/api/plans/:planId", async (req, res) => {
     try {
@@ -213,8 +220,6 @@ export function createPlansRouter(runner: AgentRunner, broadcast: BroadcastFn = 
 
       const body: PutPlanBody = req.body ?? {};
       const { title, description, status, statusUpdates, addStep, removeStep } = body;
-
-      let metaChanged = false;
 
       // --- Валидация всего тела до первой мутации ---
       if (title !== undefined && (typeof title !== "string" || !title.trim())) {
@@ -299,31 +304,17 @@ export function createPlansRouter(runner: AgentRunner, broadcast: BroadcastFn = 
         return;
       }
 
-      // --- Мутации ---
-      if (title) {
-        plan.title = title.trim();
-        metaChanged = true;
-      }
-      if (description !== undefined) {
-        plan.description = description;
-        metaChanged = true;
-      }
-      if (status !== undefined) {
-        plan.status = status as PlanStatus;
-        metaChanged = true;
-      }
-      for (const u of updates) {
-        await planService.setStepStatus(plan, u.stepId, u.status);
-      }
-      let addedStepId: string | null = null;
-      if (addStepParsed) {
-        const step = await planService.addStep(plan, addStepParsed.task, addStepParsed.index);
-        addedStepId = step.id;
-      }
-      for (const id of removedIds) {
-        await planService.removeStep(plan, id);
-      }
-      if (metaChanged) await planService.savePlan(plan);
+      // --- Мутации: весь батч под одним exclusive-локом + один save (WP-R3c/D4) ---
+      // Ошибка любой операции внутри applyEditBatch → zero-mutation (откат
+      // памяти из снапшотов; диск не тронут) — частичного состояния не остаётся.
+      const { addedStepId } = await planService.applyPlanEdit(plan, {
+        title: typeof title === "string" ? title.trim() : undefined,
+        description,
+        status: status as PlanStatus | undefined,
+        statusUpdates: updates,
+        addStep: addStepParsed,
+        removeStep: removedIds,
+      });
 
       broadcast({ type: "plan_updated", ctxId: String(req.query.ctxId ?? ""), planId: plan.id });
       res.json({

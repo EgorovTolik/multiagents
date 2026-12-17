@@ -49,6 +49,19 @@ export declare function getLogger(): LoggerSink;
 /** Подменить обработчики логгера (частично или полностью). Возвращает итоговый логгер. */
 export declare function setLogger(overrides?: Partial<LoggerSink>): LoggerSink;
 
+/**
+ * Операции транзакционного батча правок (Plan.applyEditBatch, WP-R3c / D4).
+ * Валидация значений — на стороне вызывающего (REST-роутер).
+ */
+export interface PlanEditBatchOps {
+  title?: string;
+  description?: string;
+  status?: PlanStatus;
+  statusUpdates?: Array<{ stepId: string; status: StepStatus }>;
+  addStep?: { task: string; index?: number };
+  removeStep?: string | string[];
+}
+
 /** Элемент списка планов (listPlans читает только заголовки с диска). */
 export interface PlanItem {
   id: string;
@@ -165,6 +178,14 @@ declare class Plan {
    * него нет других ссылок в дереве (shared subplan сохраняется).
    */
   removeStep(stepId: string, _depth?: number, _outerScans?: PlanStep[][]): Promise<boolean>;
+  /**
+   * WP-R3c (D4): транзакционное применение батча правок под одним exclusive-локом
+   * + один save на каждый затронутый файл. Ошибка любой операции → zero-mutation
+   * (память откатывается из снапшотов, диск не тронут). Семантика removeStep
+   * (refscan shared-subplan'ов) сохранена. Multi-file атомарность через
+   * embedded-подпланы — принятый долг (см. doc в plan.js).
+   */
+  applyEditBatch(ops: PlanEditBatchOps): Promise<{ addedStepId: string | null }>;
   attachTaskFile(stepId: string, filePath: string): Promise<void>;
   attachResultFile(stepId: string, filePath: string): Promise<void>;
   setPlan(stepId: string, subplanPathOrObject: string | Plan): Promise<void>;

@@ -36,6 +36,14 @@ export declare class PlanService {
   findStepById(plan: import("@multiagents/plan-manager").Plan, stepId: string): Promise<import("@multiagents/plan-manager").PlanStep | null>;
   addSubStep(plan: import("@multiagents/plan-manager").Plan, parentStepId: string, task: string, index?: number): Promise<import("@multiagents/plan-manager").PlanStep>;
   removeStep(plan: import("@multiagents/plan-manager").Plan, stepId: string): Promise<void>;
+  /**
+   * WP-R3c (D4): транзакционный батч правок (один лок + один save на файл;
+   * ошибка любой операции → zero-mutation). Тонкий делегат Plan.applyEditBatch.
+   */
+  applyPlanEdit(
+    plan: import("@multiagents/plan-manager").Plan,
+    ops: import("@multiagents/plan-manager").PlanEditBatchOps,
+  ): Promise<{ addedStepId: string | null }>;
   setPlan(plan: import("@multiagents/plan-manager").Plan, stepId: string, subplanPathOrObject: string | import("@multiagents/plan-manager").Plan): Promise<void>;
   getOverallProgress(plan: import("@multiagents/plan-manager").Plan): Promise<{ done: number; total: number; percent: number }>;
 }

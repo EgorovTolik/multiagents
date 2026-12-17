@@ -133,9 +133,15 @@ server tsc 0 · vitest 391/391 · eslint 0/0 · план-менеджер 78/78 
 - Зона: `server/src/api/plans.ts`, `server/src/tools/delete-plan.ts`, тесты
 - **Итог:** DELETE /api/plans/:planId?ctxId=… — валидация ctxId/planId + containment (общий validatePlanTarget), удаление через PlanService.deletePlan (та же реализация, что у тула), сброс активной ссылки контекста, `plan_deleted` ВСЕГДА при успешном удалении (REST и тул консистентны; ws-types: planId опционален). N15: lazy-singleton PlanService модуля в delete-plan.ts (эквивалентен раннеровому — оба на singleton PlanManager). Тесты: +7 (plans-api DELETE), план-тулы расширены. Гейты: tsc 0 / vitest 440 / eslint 0-0
 
-### WP-R3c · PUT /api/plans транзакционность по D4 🟡
+### WP-R3c · PUT /api/plans транзакционность по D4 🟡 — ✅ ЗАВЕРШЁН
 - Все операции (statusUpdates/addStep/removeStep) собирать и применять под одним exclusive-локом + один save; ошибка → zero-mutation
 - Зона: `server/src/api/plans.ts`, `components/plan-manager/src/plan-service.*`, тесты
+- **Итог:**
+  - Выбран вариант 1 (batch-делегат): новый метод `Plan.applyEditBatch(ops)` (plan.js) — все правки под `runExclusive(_lockKey())`; примитивы применения БЕЗ промежуточных save'ов (`_locateBatchTarget` — поиск шага с возвратом контейнера для splice, обход зеркалит findStepById); фаза сохранения — один save корневого плана + по одному на каждый мутированный embedded-контейнер; делегат `PlanService.applyPlanEdit(plan, ops)` — тонкий.
+  - Zero-mutation: снапшоты `toJSON()`-до мутаций (корень + каждый затронутый embedded, снимается первым касанием); ЛЮбая ошибка фазы применения/сохранения → `_restoreInPlace` из снапшотов НА МЕСТЕ (идентичность объектов Plan и кэш-менеджера сохранены), диск не тронут. Orphan-cleanup сирот подплана (refscan R3a #11/D5) — после успешного коммита, семантика removeStep сохранена (для удалений из embedded скан и своего дерева, и внешнего дерева-владельца).
+  - API: PUT собирает те же превалидации (400/404 до мутаций, пустое тело → 400) и вместо пооперационных делегатов зовёт `applyPlanEdit` ОДНИМ вызовом; broadcast `plan_updated` ровно один раз после успеха; контракт ответа `{ok, plan: detailed, addedStepId}` не изменён.
+  - Долг (задокументирован в doc plan.js): multi-file атомарность через embedded-подпланы не обеспечивается (успех save embedded + отказ save корня → файл embedded остаётся записанным) — two-phase commit вне объёма.
+  - Тесты: новый `components/plan-manager/tests/r3c.test.js` (9 тестов: составной батч+один save, zero-mutation при STEP_NOT_FOUND/IO-отказе save-фазы, embedded success/rollback, refscan shared-subplan в батче, удаление внутри embedded), новый `server/tests/plans-put-transactional.test.ts` (6 тестов: составной PUT/один save/один broadcast, mid-batch throw через stub-setter → диск+GET исходны, падение save-фазы, превалидация 404 без мутаций), +1 делегат-тест в plan-service.test.ts. Гейты: план-менеджер **111/111**, server tsc 0 / vitest **446/446** / eslint 0-0.
 
 ### WP-R3d · Серверные мелочи 🔷 — ✅ ЗАВЕРШЁН
 - config.ts:124,183 `String(e)` в details 500 → общие sendError-принципы (internals только лог) (N10)
