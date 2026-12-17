@@ -122,7 +122,9 @@ export type ServerMsg =
   // Plan management events
   | { type: "plan_created"; ctxId: string; planId: string }
   | { type: "plan_updated"; ctxId: string; planId: string }
-  | { type: "plan_deleted"; ctxId: string }
+  // #21: синхронизация с server/src/ws-types.ts (WsMsgPlanDeleted): сервер шлёт
+  // планId удалённого плана — клиент может уточнить, какой именно план удалён.
+  | { type: "plan_deleted"; ctxId: string; planId?: string }
   | { type: "error"; message: string };
 
 // === Plan Management Types ===
@@ -187,8 +189,15 @@ export function wsUrl(): string {
 
 let cachedToken: string | null = null; // null = ещё не получали или токена нет
 let authInit: Promise<void> | null = null;
-/** WP-R2c/D3: токен уже подхвачен из ?token= URL страницы (имеет приоритет над bootstrap). */
+/** WP-R2c/D3: токен уже подхвачен из ?token= URL страницы. */
 let urlTokenAdopted = false;
+/**
+ * WP-R7/D-S3: adopted-токен из ?token= живёт ОТДЕЛЬНО от cachedToken.
+ * Инвалидация кэша (ротация auth / параллельный 401) НЕ затирает его — иначе
+ * non-loopback LAN-клиент (bootstrap для него отдаёт token=null) терял бы
+ * единственный рабочий токен НАВСЕГДА до ручного reload с новым ?token=.
+ */
+let adoptedUrlToken: string | null = null;
 
 /** Idempotent+cached получение токена с сервера (bootstrap). Ошибки сети не фатальны. */
 export function initAuthToken(): Promise<string | null> {
@@ -207,15 +216,22 @@ export function initAuthToken(): Promise<string | null> {
   return authInit.then(() => cachedToken);
 }
 
-/** Текущий токен синхронно (после резолва initAuthToken). */
+/**
+ * Текущий токен синхронно (после резолва initAuthToken).
+ * WP-R7/D-S3, семантика «cached fresh > adopted fallback»: если bootstrap вернул
+ * токен (свежая ротация/включение auth) — приоритет у него; иначе (LAN-клиент при
+ * non-loopback bind получает от bootstrap token=null) — фолбэк на adopted URL-токен.
+ */
 export function currentAuthToken(): string | null {
-  return cachedToken || null;
+  return cachedToken || adoptedUrlToken || null;
 }
 
 /**
  * WP-R2c: инвалидация кэша токена — он протух, если сервер включил/ротировал auth
  * после загрузки вкладки. Следующий initAuthToken() выполнит bootstrap заново,
  * wsUrl()/fetchWithToken() синхронно подхватят новый токен.
+ * WP-R7/D-S3: adoptedUrlToken НЕ сбрасывается — он переживает ротации и остаётся
+ * фолбэком для LAN-клиента (см. currentAuthToken()).
  */
 export function invalidateAuthToken(): void {
   cachedToken = null;
@@ -227,8 +243,10 @@ export function invalidateAuthToken(): void {
  * Non-loopback клиент не получает токен от bootstrap (Host ∉ allowlist) — единственный
  * способ авторизоваться. После adoption токен вычистить из адресной строки через
  * history.replaceState (hash и прочие query-параметры сохраняются); НЕ логируется.
- * Bootstrap после adoption пропускается (authInit помечен resolved): иначе LAN-клиент
- * затирал бы рабочий URL-токен на null.
+ * WP-R7/D-S3: токен кладётся в adoptedUrlToken (НЕ в cachedToken) — bootstrap больше
+ * не нужно помечать resolved: если сервер вернёт свой токен, тот получит приоритет
+ * («cached fresh > adopted»); если вернёт null (LAN) — currentAuthToken() откатится
+ * на adopted-токен. Инвалидации кэш adopted не трогает.
  */
 export function adoptUrlToken(): void {
   if (urlTokenAdopted) return;
@@ -243,8 +261,7 @@ export function adoptUrlToken(): void {
   if (!t) return;
   u.searchParams.delete("token");
   window.history.replaceState(null, "", `${u.pathname}${u.search}${u.hash}`);
-  cachedToken = t;
-  authInit = Promise.resolve();
+  adoptedUrlToken = t;
 }
 
 /** Синхронные auth-заголовки для прямых fetch() в компонентах (для WP-G). */
@@ -276,9 +293,20 @@ export async function apiFetch(url: string, init?: RequestInit): Promise<Respons
   await initAuthToken();
   const res = await fetchWithToken(url, init);
   if (res.status === 401) {
+    // WP-R8: токен ЗАХВАТЫВАЕТСЯ ДО await re-bootstrap — пока идёт параллельный
+    // запрос со своим invalidateAuthToken(), кэш мог обнулиться, и чтение
+    // currentAuthToken() уже на шаге retry дало бы null вместо резолвнувшегося
+    // токена. Retry использует явное значение «fresh ?? captured».
+    const captured = currentAuthToken();
     invalidateAuthToken();
-    await initAuthToken();
-    return fetchWithToken(url, init);
+    const fresh = await initAuthToken();
+    // Та же семантика, что в currentAuthToken(): «cached fresh > adopted fallback»
+    // (captured уже включает adopted-фолбэк).
+    const retryToken = fresh || captured;
+    if (!retryToken) return fetch(url, init);
+    const headers = new Headers(init?.headers);
+    headers.set("X-Token", retryToken);
+    return fetch(url, { ...init, headers });
   }
   return res;
 }
@@ -366,7 +394,12 @@ export async function errorFromResponse(res: Response): Promise<string> {
 }
 
 export interface ClientApi {
-  send: (msg: unknown) => void;
+  /**
+   * Отправка сообщения (online — сразу; offline — в outbox).
+   * #6/R11: возвращает false, если outbox переполнен и самое старое сообщение
+   * отброшено — потребителю нужно разблокировать sentText-guard (см. useChatSend).
+   */
+  send: (msg: unknown) => boolean;
   status: ConnStatus;
   /** Подписка на входящие сообщения общего сокета (для второй «сессии» без своего WS — WP-11). */
   subscribe: (listener: (msg: ServerMsg) => void) => () => void;
@@ -390,17 +423,19 @@ export function useServer(
   const [status, setStatus] = useState<ConnStatus>("connecting");
 
   // Стабильные ссылки — потребители (хуки) могут ставить их в deps эффектов.
-  const send = useCallback((msg: unknown) => {
+  const send = useCallback((msg: unknown): boolean => {
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(msg));
-      return;
+      return true;
     }
     // Offline-outbox (WP-11): сообщение не теряется молча — встаёт в очередь
     // и flush'ится по порядку после onopen. Лимит — старше отбрасываем с warn.
     const outbox = outboxRef.current;
+    let droppedAny = false;
     if (outbox.length >= OUTBOX_MAX) {
       const dropped = outbox.shift();
+      droppedAny = true;
       console.warn(
         `[ws] Outbox переполнен (${OUTBOX_MAX}): отброшено самое старое сообщение «${
           (dropped as { type?: string })?.type ?? "?"
@@ -408,6 +443,9 @@ export function useServer(
       );
     }
     outbox.push(msg);
+    // #6/R11: сообщаем вызывающему о дропе — sentText-guard комопера иначе ждёт
+    // подтверждения, которое может никогда не прийти (composer блокировался навсегда).
+    return !droppedAny;
   }, []);
 
   const subscribe = useCallback((listener: (msg: ServerMsg) => void) => {
@@ -421,6 +459,12 @@ export function useServer(
     let closed = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let attempt = 0; // счётчик подряд идущих неудачных реконнектов для backoff
+    // WP-R9: эвристика auth-reject срабатывает только для ПЕРВОГО-ever провала
+    // (соединения ещё не было вовсе) и ровно один раз; закрытие уже РАБОТАВШЕГО
+    // сокета «перед открытием» чаще всего означает, что сервер просто лежит/
+    // перезапускается → обычный реконнект без invalidate/bootstrap.
+    let everConnected = false;
+    let startupReauthDone = false;
     // WP-B: до первого connect получаем auth-токен (bootstrap); реконнекты уже
     // используют кэшированный токен синхронно в wsUrl().
 
@@ -448,6 +492,7 @@ export function useServer(
       let everOpened = false;
       ws.onopen = () => {
         everOpened = true;
+        everConnected = true;
         if (!closed) setStatus("connected");
         attempt = 0; // успешный коннект — сброс backoff
         flushOutbox(ws);
@@ -461,12 +506,19 @@ export function useServer(
         if (!closed) setStatus("disconnected");
         // Экспоненциальный backoff: 1s→2s→4s→…→30s.
         if (!closed) {
-          // WP-R2c: реконнект после неудачной авторизации (сокет не открывался) —
-          // инвалидировать кэш, чтобы перед следующей попыткой bootstrap выдал
-          // свежий токен. Иначе реконнекты и apiFetch вечно получают 401 от устаревшего
-          // токена (вкладка клинилась до reload). Close после успешного onopen
-          // (обычный разрыв) кэш не трогает — лишний bootstrap не нужен.
-          if (!everOpened && currentAuthToken()) invalidateAuthToken();
+          // WP-R9 (эволюция WP-R2c-эвристики): «close до первого onopen при
+          // непустом токене» раньше триггерил invalidate+bootstrap на КАЖДОЙ попытке,
+          // пока сервер лежит (рестарт выглядел как auth-reject — шум bootstrap'ов).
+          // Теперь invalidate делается только если:
+          //   • сокет не открывался И соединения не было вообще (первый-ever провал),
+          //   • и re-auth ещё не пробовали в этом эпизоде (startupReauthDone).
+          // Для «сервер лежал/перезапускался» — просто реконнект с текущим токеном.
+          // Ротация токена в рантайме параллельно покрыта 401-путём apiFetch и
+          // wsUrl(), читающим currentAuthToken() заново на каждой попытке.
+          if (!everOpened && !everConnected && !startupReauthDone && currentAuthToken()) {
+            invalidateAuthToken();
+            startupReauthDone = true;
+          }
           const delay = nextReconnectDelayMs(attempt);
           attempt += 1;
           // Перед каждой попыткой реконнекта резолвим initAuthToken(): при

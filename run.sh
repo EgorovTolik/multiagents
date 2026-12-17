@@ -34,19 +34,33 @@ cd "$ROOT/server" && npm link @multiagents/plan-manager 2>/dev/null | tail -1
 echo "✅ Компоненты синхронизированы"
 echo "🚀 Запуск сервера на http://localhost:3000..."
 
-# Ротация лога с ПЕРЕСЧЁТОМ индексов (#22): собираем существующие логи
-# newest-first и перенумеровываем в .1..MAX_LOGS. Раньше сдвиг шёл только по
-# непрерывной цепочке — stale-индекс (дыра, например одинокий server.log.5,
-# переживший чистку промежуточных ротаций) выживал вечно. Теперь нумерация
-# всегда компактная; лишние за пределами окна ротации удаляются.
+# Ротация лога с ПЕРЕСЧЁТОМ индексов (#22, добор #10): собираем ВСЕ существующие
+# ротированные логи через glob $LOG_FILE.* (а не seq 1..MAX_LOGS — раньше файл
+# server.log.7/.9 с индексом за окном никогда не сканировался и жил вечно),
+# сортируем newest-first по ЧИСЛОВОМУ индексу и перенумеровываем в .1..MAX_LOGS.
+# Temp-суффиксы (.rot.PID от прерванной ротации) в выборку не попадают.
+# ROTATION-START (блок вынесен под маркер для симуляционных тестов в /tmp)
 LOG_FILE="$ROOT/server.log"
 MAX_LOGS=5
 if [ -f "$LOG_FILE" ]; then
-  # ordered[0] — текущий лог (самый свежий), далее .1..N (старее); дыры в нумерации возможны
-  ordered=("$LOG_FILE")
-  for i in $(seq 1 "$MAX_LOGS"); do
-    [ -f "$LOG_FILE.$i" ] && ordered+=("$LOG_FILE.$i")
+  shopt -s nullglob
+  # Отбираем только ТОЧНЫЕ имена server.log.<число>: любой прочий хвост
+  # (.rot.1234, .bak и т.п.) отсеивается regex'ом — temp-файлы не трогаем.
+  filtered=()
+  for f in "$LOG_FILE".*; do
+    suf="${f#"$LOG_FILE".}"
+    [[ "$suf" =~ ^[0-9]+$ ]] && filtered+=("$f")
   done
+  shopt -u nullglob
+  # Newest-first = по возрастанию числового индекса. Сортировка ЧИСЛОВАЯ
+  # (sort -n), а не лексикографическая: иначе «.10» встал бы раньше «.9».
+  # Пустой массив под set -u расворачивается guarded (${arr[@]+...}).
+  ordered=("$LOG_FILE")
+  if [ "${#filtered[@]}" -gt 0 ]; then
+    while IFS=$'\t' read -r _idx path; do
+      ordered+=("$path")
+    done < <(for f in "${filtered[@]}"; do printf '%s\t%s\n' "${f##*.}" "$f"; done | sort -t$'\t' -k1,1n)
+  fi
   total=${#ordered[@]}
   # Окно хранения: максимум MAX_LOGS нумерованных логов (старейшая — за окном — отбрасывается)
   keep=$(( total < MAX_LOGS ? total : MAX_LOGS ))
@@ -71,6 +85,7 @@ if [ -f "$LOG_FILE" ]; then
     for f in "${tmps[@]:$keep}"; do rm -f "$f"; done
   fi
 fi
+# ROTATION-END
 
 # Запуск через nohup — сервер не остановится при закрытии терминала
 cd "$ROOT/server" && nohup npx tsx src/index.ts > "$LOG_FILE" 2>&1 &

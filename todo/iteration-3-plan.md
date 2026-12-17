@@ -57,26 +57,28 @@
 
 *Нюанс:* строгий bootstrap-режим при отсутствии Host-заголовка → 403 (fail-closed); Host обязателен в HTTP/1.1 — принято.
 
-## Wave S3 · web: LAN-токен, wedge, optimistic 🟠 (до мерджа)
+## Wave S3 · web: LAN-токен, wedge, optimistic ✅ (до мерджа)
 **Зона:** `web/src/{api.ts,App.tsx,LearningPage.tsx}`, `components/{ChatCore,HelpTip,Field}.tsx`
-1. **R7/#5 — LAN URL-токен:** хранить adopted-токен ОТДЕЛЬНО от cachedToken; `invalidateAuthToken()` его НЕ сбрасывает; 401-retry и WS initAuthToken используют `cachedToken ?? adoptedUrlToken`
-2. **R8 — гонка параллельных 401:** захватить токен ДО await bootstrap и передать явно в retry
-3. **#6/R11 — sentText-wedge:** дроп из outbox (полный >50 или永不) → колбэк → reset sentText + warn-тост «сообщение не доставлено»
-4. **#11 — optimistic patch из stale tree:** применять `setStepStatusInTree` к `plansRef.current` (как rollback-путь), guard current.id === plan.id
-5. **#13 — plansRef в useEffect** (concurrent-safe)
-6. **#12 — LearningPage explicitSelect fallback:** если wanted-сессия не найдена → fall-through в обычную логику выбора
-7. **R12/#23:** notify → ChatComponent в LearningPage:626; HelpTip aria-expanded/haspopup; trailing newline Field.tsx
-8. **#21:** тип `WsMsgPlanDeleted.planId` в web/src/api.ts (синхронизация ws-types)
-9. **R9 (low):** everOpened-эвристика — неbootstrap'иться при сервере, который просто лежит (различать первый-open vs закрытый сокет)
+1. ✅ **R7/#5 — LAN URL-токен:** хранить adopted-токен ОТДЕЛЬНО от cachedToken; `invalidateAuthToken()` его НЕ сбрасывает; 401-retry и WS initAuthToken используют `cachedToken ?? adoptedUrlToken`
+2. ✅ **R8 — гонка параллельных 401:** захватить токен ДО await bootstrap и передать явно в retry (`fresh ?? captured` в apiFetch)
+3. ✅ **#6/R11 — sentText-wedge:** `ClientApi.send` возвращает boolean (false = дроп из outbox) → useChatSend/MistakesPage.reset sentText + warn-тост «Сообщение не доставлено — соединение потеряно»
+4. ✅ **#11 — optimistic patch из stale tree:** `setStepStatusInTree` применяется к `plansRef.current` (симметрично rollback-пути с guard current.id === plan.id)
+5. ✅ **#13 — plansRef в useEffect** (concurrent-safe; присваивание после коммита)
+6. ✅ **#12 — LearningPage explicitSelect fallback:** если wanted-сессия не найдена → fall-through в обычную логику выбора (URL → первая открытая → свежайшая)
+7. ✅ **R12/#23:** notify-проп из App → LearningPage → ChatComponent; HelpTip aria-expanded/aria-haspopup="dialog"; trailing newline Field.tsx
+8. ✅ **#21:** `{ type: "plan_deleted"; ctxId; planId? }` в web ServerMsg (синхронизация с WsMsgPlanDeleted)
+9. ✅ **R9 (low):** invalidate+bootstrap только для первого-ever провала (соединения ещё не было, однократно); «сервер лежал» → обычный реконнект без invalidate (нюанс → deferred-observations)
 
-## Wave S4 · CI + серверные мелочи 🔶 (quick wins)
+*Гейты Wave S3:* web tsc 0 / eslint 0/0; build web OK; root typecheck/lint зелёные; тесты server 484/484 + plan-manager 117/117.
+
+## Wave S4 · CI + серверные мелочи ✅ (quick wins)
 **Зона:** `.github/workflows/ci.yml`, `run.sh`, `server/src/{plan-service.js,utils.ts}`, `server/tests/`, `components/plan-manager/src/planmanager.js` (typos)
-1. **#10 — run.sh ротация:** glob `$LOG_FILE.*` вместо `seq 1..MAX_LOGS` (+ исключить temp-suffixes) — stale `.7`/`.9` выметаются; тест-сценарии + перезапуск ./run.sh + смоук
-2. **#18/CI — gitleaks checksum:** sha256-verification скачанного бинаря
-3. **#20 — deletePlan .prev unlink failure:** ENOENT и прочие IO-ошибки → log-only (план уже удалён → 200, не 500)
-4. **#14b/#27 nits:** validateParam dead-code комментарий; typos planmanager.js:515 (« phụcание»); MessageRow.tsx:63 «内容的-хэш»
-5. **eslint tests/ (#19-R1):** решение — добавить в CI или явный scope-comment
-6. **#19-R2 verify server lint job** — уже добавлен в R4: подтвердить фактом
+1. ✅ **#10 — run.sh ротация:** glob `$LOG_FILE.*` вместо `seq 1..MAX_LOGS`; temp-суффиксы (`.rot.PID`) отсеиваются regex'ом; сортировка ЧИСЛОВАЯ (`.9` перед `.10`); блок под маркерами ROTATION-START/END + 6 симуляционных сценариев (/tmp/rot-test.sh, 12 проверок); ./run.sh перезапущен + WS-смоук зелёный
+2. ✅ **#18/CI — gitleaks checksum:** sha256 `551f6fc8…470eb` (linux_x64) из официального gitleaks_8.30.1_checksums.txt, сверен локально с скачанным tar.gz; `sha256sum -c` в install-шаге
+3. ✅ **#20 — deletePlan .prev unlink failure:** любая ошибка unlink .prev после успешного удаления основного файла → logger.warn + resolve(true) (идемпотентный успех, не 500); тест: .prev = директория (естественный EPERM/EISDIR без моков) + spy на console.warn
+4. ✅/🔶 **#14b/#27 nits:** validateParam — dead-split убран (после reject «/» равенство «..»); typos planmanager.js ×3 (« phụcание» → «восстановление», строки 23/517/522); MessageRow.tsx:63 — **зона S3** (web/src), пропущен осознанно
+5. ✅ **eslint tests/ (#19-R1):** решение — scope-comment в ci.yml (lint scope = server/src/; 13 error в tests/ задокументированы как отдельный долг, в CI-гейт не тащим)
+6. ✅ **#19-R2 verify server lint job** — подтверждено: шаг `Lint` (`working-directory: server`, `run: npm run lint`) присутствует в джобе server
 
 ## Решения (предлагаемые, к подтверждению при запуске)
 - **D-S1:** rollback-owner нормализуется до nearest Plan (без PlanStep._restoreInPlace)

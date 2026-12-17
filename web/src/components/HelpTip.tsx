@@ -73,6 +73,8 @@ export function HelpTip({ text }: { text: string }) {
         role="button"
         tabIndex={0}
         aria-label="Подсказка"
+        aria-expanded={open}
+        aria-haspopup="dialog"
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();

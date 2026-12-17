@@ -4,7 +4,7 @@
  * manager-делегатов. Все записи изолированы в tmpdir через опцию contextsRoot.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -67,6 +67,35 @@ describe('PlanService — manager-level операции', () => {
     expect(svc.getCachedPlan(plan.id)).toBeNull();
     // Повторное удаление — файл уже отсутствовал
     expect(await svc.deletePlan(CTX, plan.id)).toBe(false);
+  });
+
+  it('deletePlan (#20): сбой unlink .prev после успешного удаления → resolve(true), warn, кэш чист', async () => {
+    const plan = await svc.createPlan(CTX, { title: 'Prev-sboj', createdBy: 'u' });
+    const plansDir = path.join(rootDir, CTX, 'plans');
+    // .prev делаем ДИРЕКТОРИЕЙ: unlink на директорию всегда бросает не-ENOENT
+    // ошибку (EISDIR на Linux / EPERM на macOS) — естественная симуляция IO-сбоя
+    // без моков fs/promises (импорт в plan-service.js именованный, spy навязчив).
+    fs.mkdirSync(`${plansDir}/${plan.id}.json.prev`);
+    expect(fs.existsSync(`${plansDir}/${plan.id}.json.prev`)).toBe(true);
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let result = false;
+    let warned = false;
+    try {
+      // План УДАЛЁН → идемпотентный успех (true), а не 500 из-за .prev
+      result = await svc.deletePlan(CTX, plan.id);
+    } finally {
+      // ВАЖНО: читать calls ДО mockRestore — restore сбрасывает историю вызовов
+      warned = warnSpy.mock.calls.some((args) => String(args[0] ?? '').includes('.prev'));
+      warnSpy.mockRestore();
+    }
+
+    expect(result).toBe(true);
+    // Основной файл удалён, кэш чист; .prev-директория не мешала
+    expect(fs.existsSync(path.join(plansDir, `${plan.id}.json`))).toBe(false);
+    expect(svc.getCachedPlan(plan.id)).toBeNull();
+    // Warn залогирован (unlink .prev не удался)
+    expect(warned).toBe(true);
   });
 
   it('getManager возвращает PlanManager с contextsRoot из опций', () => {

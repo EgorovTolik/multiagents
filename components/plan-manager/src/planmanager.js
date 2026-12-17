@@ -20,7 +20,7 @@ const ROOT_DIR = resolve(process.cwd(), '..');
  * WP-R3a (#30): явный КОРОТКИЙ тайм-аут захвата лока на пути восстановления
  * из бэкапа. Если живой writer держит лок — recovery не блокируется на
  * default 5с и не бросает исключение: данные бэкапа уже в памяти и отдаются
- * (read-only phụcание безопаснее исключения), файл восстанавливается при
+ * (read-only восстановление безопаснее исключения), файл восстанавливается при
  * следующем успешном захвате лока. Минимум с env PLAN_MANAGER_LOCK_TIMEOUT_MS,
  * потолок — это значение.
  */
@@ -514,12 +514,12 @@ export class PlanManager {
             `Failed to parse plan file and its backup (${backupError.message}): ${parseError.message}`
           );
         }
-        getLogger().warn(`[planmanager] Файл плана ${filePath} повреждён — phụcание данных из ${backupFilePath}`);
+        getLogger().warn(`[planmanager] Файл плана ${filePath} повреждён — восстановление данных из ${backupFilePath}`);
         // WP-R3a (#30): восстановление основного файла — best-effort под
         // file-lock'ом с явным коротким тайм-аутом (RESTORE_LOCK_TIMEOUT_MS).
         // Если живой writer держит лок — recovery НЕ бросает исключение и не
         // ждёт default 5с: данные бэкапа уже в памяти и отдаются (read-only
-        // phụcание безопаснее исключения), .prev сохраняется для повторной
+        // восстановление безопаснее исключения), .prev сохраняется для повторной
         // попытки восстановления (удаляем только при успешной записи).
         const lockPath = `${filePath}.lock`;
         const restoreTimeout = Math.min(lockTimeoutMs(), RESTORE_LOCK_TIMEOUT_MS);

@@ -10,10 +10,12 @@ import path from "node:path";
  */
 export function validateParam(value: string): boolean {
   if (!value) return false;
-  // «/» запрещён целиком (параметр — один сегмент пути); «..» проверяется как
-  // путь-сегмент (split), а не подстрока, — «my..file.md» остаётся валидным именем.
+  // «/» запрещён целиком (параметр — один сегмент пути). После этого reject'а
+  // значение гарантированно БЕЗ слэшей, поэтому split по «/» был мёртвым кодом
+  // (единственный сегмент = само value): проверка «..» сводится к равенству.
+  // «my..file.md» остаётся валидным именем — traversal — это имя РОВНО «..».
   if (value.includes("/")) return false;
-  return value.split("/").every((seg) => seg !== "..");
+  return value !== "..";
 }
 
 /** Парсинг списка моделей из ответа OpenAI-compatible API (data или models). */

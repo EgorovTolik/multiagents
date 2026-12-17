@@ -45,7 +45,12 @@ interface UseChatSendOptions {
    * (offline-outbox useServer'а) + тост «Нет соединения — сообщение в очереди».
    */
   connected: boolean;
-  onSend: (text: string, files?: AttachedFile[]) => void;
+  /**
+   * Отправка сообщения. Возвращает false, если api.send сообщил о дропе из
+   * переполненного outbox (#6/R11) — тогда sentText-guard сбрасывается, чтобы
+   * компер не блокировался навсегда в ожидании подтверждения.
+   */
+  onSend: (text: string, files?: AttachedFile[]) => boolean | void;
   onInputChange: (value: string) => void;
   setSentText: (value: string | null) => void;
   setAttachedFiles: Dispatch<SetStateAction<AttachedFile[]>>;
@@ -76,7 +81,15 @@ export function useChatSend({
     // guard до получения подтверждения), чтобы постановка в очередь была видимой.
     if (!connected) notify?.("Нет соединения — сообщение в очереди");
     setSentText(text || "(файл)");
-    onSend(text || "Посмотри на файл", attachedFiles.length > 0 ? attachedFiles : undefined);
+    const dropped =
+      onSend(text || "Посмотри на файл", attachedFiles.length > 0 ? attachedFiles : undefined) === false;
+    if (dropped) {
+      // #6/R11: outbox переполнен — самое старое сообщение отброшено; sentText-guard
+      // держал бы компер заблокированным до message_received, которое может не прийти.
+      // Разблокируем и честно предупреждаем.
+      setSentText(null);
+      notify?.("Сообщение не доставлено — соединение потеряно");
+    }
     onInputChange("");
     setAttachedFiles([]);
   }, [input, attachedFiles, sentText, connected, onSend, onInputChange, setSentText, setAttachedFiles, notify]);

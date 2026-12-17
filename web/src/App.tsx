@@ -26,10 +26,17 @@ import { downloadUrl } from "./utils/download";
 import { planProgressOf, setStepStatusInTree, stepStatusAt } from "./utils/plan";
 
 // ─── Hash routing ────────────────────────────────────────────────────────────────
+/** Нормализация «главного» хэша: `#/` (закладка/ссылка) ≡ пустой хэш. Без этого
+ *  isMainView ложно → message_received не сбрасывает sentText → композер
+ *  блокируется навсегда (браузерный QA-находка волны S3). */
+function normalizeHash(h: string): string {
+  return h === "#/" ? "" : h;
+}
+
 function useHashRoute(): string {
-  const [hash, setHash] = useState(window.location.hash);
+  const [hash, setHash] = useState(normalizeHash(window.location.hash));
   useEffect(() => {
-    const fn = () => setHash(window.location.hash);
+    const fn = () => setHash(normalizeHash(window.location.hash));
     window.addEventListener("hashchange", fn);
     return () => window.removeEventListener("hashchange", fn);
   }, []);
@@ -76,10 +83,17 @@ export default function App() {
   const archive = useArchiveState();
   const recovery = useRecoveryState();
   const plans = usePlansState();
-  /** WP-R2d: свежий снапшот plans на момент render — откат optimistic-патча
-   * (handlePlanStepStatus) читает ТЕКУЩЕЕ дерево из ref, а не из stale-closure. */
+  // Стабильный селектор (usePlansState возвращает его через useCallback) —
+  // чтобы handlePlanStepStatus не тянул весь `plans` в deps (eslint #11).
+  const { patchSteps } = plans;
+  /** WP-R2d/#11: снапшот plans на момент ПОСЛЕДНЕГО РЕНДЕРА — и optimistic-патч,
+   * и откат (handlePlanStepStatus) читают ТЕКУЩЕЕ дерево из ref, а не из stale-closure.
+   * #13: присваивание в useEffect (после коммита) — concurrent-safe: ref всегда
+   * отражает последний рендеренный plans; effect отрабатывает до любого клика. */
   const plansRef = useRef(plans);
-  plansRef.current = plans;
+  useEffect(() => {
+    plansRef.current = plans;
+  }, [plans]);
 
   const { toasts, notify, dismiss } = useToasts();
 
@@ -202,11 +216,14 @@ export default function App() {
     async (stepId: string, status: PlanStep["status"]) => {
       if (!activeCtx) return;
       const ctxId = activeCtx.id;
-      const plan = plans.plans[ctxId];
-      const prevStatus = plan ? stepStatusAt(plan.steps, stepId) : undefined;
+      // #11: оптимистичный патч применяем к СВЕЖЕМУ дереву из plansRef, а не к
+      // pre-request снапшоту из closure: конкурентный plan_updated между рендером и
+      // кликом не перезапишется старым деревом (симметрично rollback-пути ниже).
+      const plan = plansRef.current.plans[ctxId];
+      const prevStatus = plan ? stepStatusAt(plan.steps ?? [], stepId) : undefined;
       if (!plan || !prevStatus) return;
       if (prevStatus === status) return;
-      plans.patchSteps(ctxId, setStepStatusInTree(plan.steps ?? [], stepId, status));
+      patchSteps(ctxId, setStepStatusInTree(plan.steps ?? [], stepId, status));
       try {
         const res = await apiFetch(
           `/api/contexts/${encodeURIComponent(ctxId)}/plans/${encodeURIComponent(plan.id)}` +
@@ -225,12 +242,14 @@ export default function App() {
         // ТОЛЬКО статус нашего шага, остальное дерево остаётся текущим.
         const current = plansRef.current.plans[ctxId];
         if (current && current.id === plan.id) {
-          plans.patchSteps(ctxId, setStepStatusInTree(current.steps ?? [], stepId, prevStatus));
+          patchSteps(ctxId, setStepStatusInTree(current.steps ?? [], stepId, prevStatus));
         }
         notify(`Не удалось обновить статус шага: ${describeError(e)}`, { sticky: true });
       }
     },
-    [activeCtx, plans, notify]
+    // #11: дерево планов читается через plansRef — `plans` в deps больше не нужен,
+    // callback стабилен между обновлениями plan_updated (patchSteps сам стабилен).
+    [activeCtx, notify, patchSteps]
   );
 
   // ─── QA-fixes#2: тосты + WS-error-оверлей видимы на ВСЕХ роутах ──────────────
@@ -298,6 +317,7 @@ export default function App() {
       <>
         <LearningPage
           api={api}
+          notify={notify}
           onBack={(_agentId) => {
             window.location.hash = "#/agents";
           }}
@@ -371,8 +391,9 @@ export default function App() {
             setAttachedFiles={setAttachedFiles}
             onAddFiles={addFiles}
             onSend={(text, files) => {
-              // QA-fixes#1: UI AttachedFile → ws-контракт {filename, content} (ws-validation.ts)
-              api.send({ type: "message", ctxId: activeCtx.id, text, files: toWsFiles(files) });
+              // QA-fixes#1: UI AttachedFile → ws-контракт {filename, content} (ws-validation.ts).
+              // #6/R11: результат (false = дроп из outbox) пробрасывается в useChatSend.
+              return api.send({ type: "message", ctxId: activeCtx.id, text, files: toWsFiles(files) });
             }}
             onApplySkills={applySkills}
             onCancelHandoff={() => api.send({ type: "cancel_handoff", ctxId: activeCtx.id })}

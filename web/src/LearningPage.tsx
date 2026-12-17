@@ -26,10 +26,13 @@ import { fmtDay, formatBytes } from "./utils/format";
 interface Props {
   /** Общий WS-клиент App (WP-13: одна WebSocket-сессия на всё приложение). */
   api: ClientApi;
+  /** R12/#23: тост-канал из App — прокидывается в ChatComponent (offline-тост,
+   * дроп outbox, «Скопировано»). Без него фидбэк чата молчал на #/training. */
+  notify?: (text: string) => void;
   onBack: (agentId?: string) => void;
 }
 
-export default function LearningPage({ api, onBack }: Props) {
+export default function LearningPage({ api, notify, onBack }: Props) {
   // WP-G/H1: хэш — reactive (hashchange-листенер): смена #/training/:agent/:session
   // из самого компонента (handleSelectSession/handleCreateSession/delete) теперь
   // перерисовывает страницу и перезапускает loadSessions по новым deps.
@@ -169,11 +172,17 @@ export default function LearningPage({ api, onBack }: Props) {
       // 1. If URL specifies a session ID, select it
       // 2. Otherwise, select first open (non-completed) session
       // 3. Otherwise, select most recent session by last activity
-      if (explicitSelectRef.current !== undefined) {
-        const wanted = explicitSelectRef.current;
-        explicitSelectRef.current = undefined; // одноразовый флаг
-        const chosen = wanted ? sessList.find((x) => x.id === wanted) ?? null : null;
-        if (chosen) setActiveSession(chosen);
+      // #12: если wanted-сессия НЕ найдена в списке (удалена/пропала) — не молча
+      // пропускаем выбор, а падаем в обычную priority-логику (URL → первая открытая
+      // → свежайшая), как в ветках без явного флага.
+      const explicit = explicitSelectRef.current;
+      explicitSelectRef.current = undefined; // одноразовый флаг — сбрасываем всегда
+      const chosen =
+        typeof explicit === "string" && explicit
+          ? sessList.find((x) => x.id === explicit) ?? null
+          : null;
+      if (chosen) {
+        setActiveSession(chosen);
       } else if (targetSessionId) {
         const target = sessList.find((s) => s.id === targetSessionId);
         if (target) setActiveSession(target);
@@ -643,13 +652,15 @@ export default function LearningPage({ api, onBack }: Props) {
               onSend={(text, files) => {
                 // QA-fixes#1/#3: 📎 был noop, а files слались в старом UI-формате —
                 // тот же путь, что и в главном чате (wire-контракт {filename, content}).
-                api.send({ type: "message", ctxId: contextMeta.id, text, files: toWsFiles(files) });
+                // #6/R11: результат (false = дроп из outbox) пробрасывается в useChatSend.
+                return api.send({ type: "message", ctxId: contextMeta.id, text, files: toWsFiles(files) });
               }}
               onApplySkills={() => {}}
               onCancelHandoff={() => api.send({ type: "cancel_handoff", ctxId: contextMeta.id })}
               onAbort={() => api.send({ type: "abort", ctxId: contextMeta.id })}
               onClose={handleCloseSession}
               showAgentInfo={true}
+              notify={notify}
             />
           ) : sessions.length > 0 ? (
             <div className="flex flex-1 items-center justify-center p-4">

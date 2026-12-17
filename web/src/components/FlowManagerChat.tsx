@@ -21,7 +21,8 @@ export interface FlowManagerChatProps {
   attachedFiles: AttachedFile[];
   setAttachedFiles: React.Dispatch<React.SetStateAction<AttachedFile[]>>;
   onAddFiles: (files: FileList | File[]) => void;
-  onSend: (text: string, files?: AttachedFile[]) => void;
+  /** Отправка сообщения; false — дроп из outbox (#6/R11, см. useChatSend). */
+  onSend: (text: string, files?: AttachedFile[]) => boolean | void;
   onApplySkills: (ids: string[]) => void;
   onAbort: () => void;
   /** Тост-канал (WP-R2e/L6): «Скопировано» в строках + тост offline-очереди. */

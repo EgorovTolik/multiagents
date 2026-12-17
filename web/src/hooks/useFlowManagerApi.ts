@@ -137,9 +137,10 @@ export function useFlowManagerApi({ api, analyzedCtxId }: UseFlowManagerApiOptio
   const getSessionId = useCallback((): string | null => sessionIdRef.current, []);
 
   // Отправка через общий сокет: при отсутствии соединения сообщение уйдёт в outbox.
+  // #6/R11: пробрасываем результат api.send (false = дроп из переполненного outbox).
   const send = useCallback(
-    (message: { type: string; ctxId?: string; text?: string; files?: { filename: string; content: string }[] }) => {
-      apiSend(message);
+    (message: { type: string; ctxId?: string; text?: string; files?: { filename: string; content: string }[] }): boolean => {
+      return apiSend(message);
     },
     [apiSend]
   );

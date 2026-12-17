@@ -12,6 +12,9 @@
 import { join } from "path";
 import { unlink } from "fs/promises";
 import { PlanManager } from "@multiagents/plan-manager";
+import { createLogger } from "./logger.js";
+
+const logger = createLogger("plan-service");
 
 export class PlanService {
   /** @type {PlanManager|null} */
@@ -116,11 +119,17 @@ export class PlanService {
       if (e.code !== "ENOENT") throw e;
       return false;
     }
-    // Резервную копию (.prev) тоже удаляем, если осталась
+    // Резервную копию (.prev) тоже удаляем, если осталась.
+    // #20 (идемпотентность): основной файл УЖЕ удалён и кэш вычищен — план
+    // фактически удалён. Любая ошибка unlink .prev здесь (ENOENT или IO-сбой:
+    // EPERM/EISDIR/…) — не причина отдавать REST 500: логируем warn и продолжаем
+    // (успех). Иначе клиент получал бы 500 на уже применённое удаление.
     try {
       await unlink(`${filePath}.prev`);
     } catch (e) {
-      if (e.code !== "ENOENT") throw e;
+      logger.warn(
+        `[plan-service] deletePlan: основной файл удалён, но unlink .prev не удался (код: ${e?.code ?? e}): ${filePath}.prev — игнорируем`
+      );
     }
     return true;
   }

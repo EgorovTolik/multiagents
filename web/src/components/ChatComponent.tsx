@@ -45,8 +45,8 @@ export interface ChatComponentProps {
 
   /** Колбэк добавления файлов */
   onAddFiles: (files: FileList | File[]) => void;
-  /** Колбэк для отправки сообщения */
-  onSend: (text: string, files?: AttachedFile[]) => void;
+  /** Колбэк для отправки сообщения (false — дроп из outbox, см. useChatSend/#6). */
+  onSend: (text: string, files?: AttachedFile[]) => boolean | void;
   /** Колбэк применения навыков */
   onApplySkills: (ids: string[]) => void;
   /** Колбэк отмены передачи */

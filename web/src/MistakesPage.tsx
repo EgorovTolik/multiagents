@@ -120,10 +120,16 @@ export default function MistakesPage({ analyzedCtxId, api, agents, notify }: Mis
         }
       }
 
-      // Отправить сообщение через WebSocket (files → ws-контракт {filename, content})
-      sendFlowMessage({ type: "message", ctxId: sessionId, text, files: toWsFiles(files) });
+      // Отправить сообщение через WebSocket (files → ws-контракт {filename, content}).
+      // #6/R11: при дропе из переполненного outbox разблокируем sentText и предупреждаем —
+      // иначе flowSentText залип бы навсегда в ожидании message_received.
+      const dropped = sendFlowMessage({ type: "message", ctxId: sessionId, text, files: toWsFiles(files) }) === false;
+      if (dropped) {
+        setFlowSentText(null);
+        notify?.("Сообщение не доставлено — соединение потеряно");
+      }
     },
-    [getSessionId, ensureSession, sendFlowMessage]
+    [getSessionId, ensureSession, sendFlowMessage, notify]
   );
 
   return (
@@ -177,7 +183,11 @@ export default function MistakesPage({ analyzedCtxId, api, agents, notify }: Mis
             attachedFiles={flowAttachedFiles}
             setAttachedFiles={setFlowAttachedFiles}
             onAddFiles={addFlowFiles}
-            onSend={(text, files) => handleFlowSend(text, files)}
+            onSend={(text, files) => {
+              // Асинхронный handleFlowSend сам обрабатывает дроп outbox внутри (#6/R11),
+              // поэтому результат сюда не пробрасываем (void — useChatSend не трогает).
+              void handleFlowSend(text, files);
+            }}
             onApplySkills={() => {}}
             notify={notify}
             onAbort={() =>
