@@ -147,15 +147,37 @@
 ## Wave 3 — параллельно
 
 ### WP-F 🟡 Промпты / конфиги агентов / тулы
-**Файлы:** `system/*.md`, `docs/system/*`, `agents/*/config.json`, `server/src/tools/*`, `plan-utils.ts`
-- `30-handoff-files.md` — переписать под реальный `route_to_agent(type,title,body)`; синхронно AGENTS-GUIDE.md, PROJECT-README.md
-- `01-working-directory.md` — хардкод `/Users/anatoliy/…`; развести термины с 00-environment.md
-- denylist ×11 копий → дефолт в сервере, в конфигах только отклонения
-- deployer: пустое description (роутинг вслепую); семантика model null-vs-absent зафиксировать (registry)
-- Тулы: isError в delete-plan (+ реальная delete-семантика по решению WP-D); embed_subplan — изолировать от списка планов; убрать ручную валидацию поверх TypeBox; 4 реализации ok/err → plan-utils
 
-### WP-G 🟡 Web
+> **Статус: ✅ ЗАВЕРШЁН (2026-12-17).** Все пункты закрыты:
+> - **handoff_file в промптах:** `system/30-handoff-files.md` переписан целиком под реальный протокол `route_to_agent(to, reason, type, title, body)` (сам создаёт task/result-файл, нумерация `ctx.taskCounter`, коллизии закрыты инкрементом номера); синхронно почищены `docs/system/AGENTS-GUIDE.md`, `PROJECT-README.md` (+ заодно устаревшие таблицы инструментов: shared_store→artifact_store, subagent_* закрыты серверным denylist'ом) и `docs/mcp-access-for-agents.md`.
+> - **01-working-directory.md:** хардкод `/Users/anatoliy/…` убран; терминам разведены в 00-environment.md («рабочая директория» = «директория контекста» — одно и то же, путь из начала системного промпта).
+> - **denylist ×11 → серверный дефолт:** `DEFAULT_AGENT_DISABLED_TOOLS` (22 имени) + чистая `resolveAgentExcludeTools()` в registry.ts; merge выполняется в session-manager.createSession (серверный дефолт ∪ дельта конфига); runner.defaultDisabledToolNames() — объединение статического фолбэка с динамической группой pi-SDK "subagents" (fail-safe). В конфигах остались только дельты: feature-planner [bash, edit, write]; у остальных 10 — ключ удалён. create_agent больше не пишет denylist в config.json (дефолт применяется автоматически). Эквивалентность закреплена тестами (agent-tools.test.ts: константа = прежний блок; конфиги реальных агентов — таблица до/после).
+> - **deployer:** осмысленное description (SSH-публикация согласованных артефактов — для роутинга). **model null-vs-absent:** нормализация в registry.ts (null/""/не-строка → undefined = дефолтная модель) + док AgentDef.model; конфиги chain-router (null) и git-manager (строка) не тронуты.
+> - **Тулы:** `isValidPlanId`+PLAN_ID_PATTERN вынесены в tools/plan-utils.ts (единый источник для api/plans.ts и тулов; UUID-чек planId в getTargetPlan/delete_plan — закрыт open-question WP-A); delete_plan переписан — isError на всех ошибках + семантика PlanService.deletePlan (удаляет файл + .prev, чистит кэш, снимает активную ссылку); embed_subplan — подплан в `<plans>/subplans/<id>.json` (невидим listPlans/UI) + откат сироты при падении setPlan (L3); ручная typeof/trim-валидация поверх TypeBox убрана в 6 тулах; 4 реализации ok/err → toolOk/toolError в plan-utils (toolError теперь ВСЕГДА isError — фикс M7 для всех тулов); update_plan_step: status сделан required (расхождение описание↔поведение, L1).
+> - **Тесты:** новый `server/tests/plan-tools.test.ts` (11 тестов: delete_plan isError+семантика, embed_subplan изоляция+откат, UUID-валидация/traversal, хелперы) + расширение agent-tools.test.ts (denylist-эквивалентность ×11, resolveAgentExcludeTools, model-нормализация). Сервер: tsc 0, vitest 391/391.
+
+**Файлы:** `system/*.md`, `docs/system/*`, `agents/*/config.json`, `server/src/tools/*`, `plan-utils.ts`
+- ~~`30-handoff-files.md` — переписать под реальный `route_to_agent(type,title,body)`; синхронно AGENTS-GUIDE.md, PROJECT-README.md~~ ✅
+- ~~`01-working-directory.md` — хардкод `/Users/anatoliy/…`; развести термины с 00-environment.md~~ ✅
+- ~~denylist ×11 копий → дефолт в сервере, в конфигах только отклонения~~ ✅
+- ~~deployer: пустое description (роутинг вслепую); семантика model null-vs-absent зафиксировать (registry)~~ ✅
+- ~~Тулы: isError в delete-plan (+ реальная delete-семантика по решению WP-D); embed_subplan — изолировать от списка планов; убрать ручную валидацию поверх TypeBox; 4 реализации ok/err → plan-utils~~ ✅
+
+### WP-G ✅ Web (выполнен, не закоммичен)
 **Файлы:** `web/src/**`
+- LearningPage: stale-deps handleMsg (depsRef-паттерн) ✅; impure updater setSessions → чистый выбор до setState ✅; hashchange-листener (hash стал reactive state) ✅
+- ChatCore из ChatComponent/FlowManagerChat (~85% дубль; lightbox+connected-check разошлись) ✅ → `components/ChatCore.tsx` (ChatSurface + useStreamingIdx/useChatSend/useAutoFocusInput); SimpleChat осознанно НЕ подключён (read-only, свои классы — долг ниже); ☰-кнопка теперь рендерится только при реальном onOpenSidebar (App включает мобильный сайдбар; mistakes/обучение — скрыт)
+- SkillsPage: рендерить ошибки (`_error`) ✅ + error-баннер с ✕; detail-гонки AgentEditor/SkillsPage/SettingsPage (cancelled-flag) ✅; double-submit guard (saving) ✅
+- MistakesPage: sentText double-send ✅ (сброс по assistant_end/message_received через api.subscribe); in-flight promise-кэш создания ✅; переезд на POST /api/mistakes/sessions (GET-алиас больше не зовётся), loadExistingSession+createSession → ensureSession (find-or-create); баннер sessionError ✅
+- api.ts outbox: возвращать остаток при обрыве во время flush ✅ (+ closed-guard setStatus)
+- PlanEditorModal ✅ РЕШЕНИЕ: **подключено** onStatusChange → POST .../steps/:stepId/status; optimistic + откат снапшота + тост ✅; дедуп рекурсии прогресса → `utils/plan.ts` (planProgressOf/setStepStatusInTree/stepStatusAt/findStep); сентинел PUT «пустое тело → 400»: фронт шлёт только POST статуса (структурные мутации — будущая работа, PUT не зовётся)
+- ☰ hamburger: включён в главном чате (App → setSidebarOpen), скрыт там, где сайдбара нет ✅; HandlerTable → строится ОДИН раз через live-view deps-ref ✅; поллинг (fetchContextSizes 10с, sessions 5с) — пауза при document.hidden ✅
+- Мёртвый код: agentColor(api.ts) ✅ удалён, ChatComponent.md ✅, _recoveryHistory/onAgentResponseReceived/_saving/_saved ✅, borderClass-дубли → utils/style.ts ✅; any×6 ✅ (App/LearningPage/SettingsPage/useFlowManagerApi — typified/unknown); label htmlFor ✅ (Field: неявная ассоциация <label> без ~30 правок call-sites); русские регулярки system-сообщений → `utils/systemMessageParser.ts` (протокол не тронут) ✅; messageKey idx-фолбэк → контентный ключ (ts+роль+агент+хэш текста) ✅
+- Auth-race: сырые fetch→apiFetch в SkillsPage/SettingsPage/useFlowManagerApi ✅ (голый fetch остался только внутри api.ts bootstrap/apiFetch)
+- Проверки: tsc 0; eslint 0 errors / 0 warnings (было 11 — все закрыты, включая Toast ref); vite build ✅; POST step-status против живого :3000 (200/400 ErrorObject) ✅
+- **Долги (записать):** Web vitest для useServerMessages/ChatCore/useFlowManagerApi; SimpleChat — потенциальное частичное переиспользование ChatSurface; L6 notify=NOOP (тост «Скопировано»); L7 SimpleChat форс-автоскролл; L10 useDirtyFormGuard хук (guardedAction ×3)
+
+<details><summary>Исходный список WP-G</summary>
 - LearningPage: stale-deps handleMsg (depsRef-паттерн), impure updater setSessions
 - ChatCore из ChatComponent/FlowManagerChat/SimpleChat (~85% дубль; lightbox+connected-check разошлись)
 - SkillsPage: рендерить ошибки (`_error`); detail-гонки AgentEditor/SkillsPage/SettingsPage (cancelled-flag)
@@ -165,6 +187,7 @@
 - ☰ hamburger: включить или убрать; HandlerTable → useMemo; поллинг — пауза при скрытой вкладке
 - Мёртвый код: agentColor(api.ts), ChatComponent.md, _recoveryHistory и др.; any×6; label htmlFor (~30 полей)
 - ~~Web vitest~~ ✅ РЕШЕНИЕ: **долг** (выгода невелика; UI-флоу покрывает браузерный субагент) → `todo/deferred-observations.md`
+</details>
 
 ---
 
