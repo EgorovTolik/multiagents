@@ -83,10 +83,15 @@ declare class PlanStep {
 
   /** Все подшаги: inline (_steps) или из встроенного подплана. */
   steps(): Promise<PlanStep[]>;
-  /** _depth — внутренний счётчик глубины (guard циклов planFile, WP-E/M2). */
+  /**
+   * _depth — внутренний счётчик глубины (guard циклов planFile, WP-E/M2).
+   * WP-R3a (#12): при цикле planFile (A→B→A) бросает nestingDepthError
+   * (err.isNestingDepthError === true), а не возвращает null — консистентно
+   * с countSteps/detailed; null только когда шага действительно нет.
+   */
   findStepById(stepId: string, _depth?: number): Promise<PlanStep | null>;
   addStep(task?: string, index?: number): Promise<PlanStep>;
-  removeStep(stepId: string, _depth?: number): Promise<boolean>;
+  removeStep(stepId: string, _depth?: number, _outerScans?: PlanStep[][]): Promise<boolean>;
   setPlanFile(path: string): Promise<void>;
   setPlan(plan: Plan): Promise<void>;
   resetCache(_depth?: number): void;
@@ -128,7 +133,7 @@ declare class Plan {
     version?: number;
   });
 
-  static fromJSON(data: object, filePath: string): Plan;
+  static fromJSON(data: object, filePath: string, ownerManager?: PlanManager): Plan;
 
   isValid(): boolean;
   getValidationErrors(): Array<{ stepId?: string; error: string }>;
@@ -146,13 +151,20 @@ declare class Plan {
   addPlan(plan: Plan, index?: number): Promise<PlanStep>;
   setStepStatus(stepId: string, status: StepStatus): Promise<void>;
   setStepTask(stepId: string, task: string): Promise<void>;
+  /**
+   * _depth — внутренний счётчик глубины (guard циклов planFile, WP-E/M2).
+   * WP-R3a (#12): при цикле planFile бросает nestingDepthError
+   * (err.isNestingDepthError === true), а не возвращает null.
+   */
   findStepById(stepId: string, _depth?: number): Promise<PlanStep | null>;
   /**
    * Удалить шаг (включая поиск во встроенных подпланах). WP-R1c: true при
    * успехе на любом уровне рекурсии (раньше — undefined, что ломало цикл
    * поиска и приводило к ложному STEP_NOT_FOUND у корня).
+   * WP-R3a (#11/D5): файл подплана удалённого шага стирается только если на
+   * него нет других ссылок в дереве (shared subplan сохраняется).
    */
-  removeStep(stepId: string, _depth?: number): Promise<boolean>;
+  removeStep(stepId: string, _depth?: number, _outerScans?: PlanStep[][]): Promise<boolean>;
   attachTaskFile(stepId: string, filePath: string): Promise<void>;
   attachResultFile(stepId: string, filePath: string): Promise<void>;
   setPlan(stepId: string, subplanPathOrObject: string | Plan): Promise<void>;
@@ -181,6 +193,8 @@ declare class PlanManager {
   /** WP-E/M4: ключ кэша ctxId+planId; устаревший кэш (файл изменён externally) перечитывается с диска. */
   loadPlan(ctxId: string, planId: string): Promise<Plan | null>;
   /** Без ctxId — legacy-поиск по planId во всех контекстах (первый найденный). */
+  /** WP-R3a (#31): staleness-check — устаревшая запись выбрасывается, null.
+   * Re-read выполняет вызывающий через loadPlan/loadPlanByFile. */
   getCachedPlan(planId: string, ctxId?: string): Plan | null;
   /** Без ctxId удаляются все записи кэша с этим planId (legacy-поведение). */
   removeCachedPlan(planId: string, ctxId?: string): void;

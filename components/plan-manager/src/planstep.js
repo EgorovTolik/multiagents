@@ -3,7 +3,8 @@
  */
 
 import { randomUUID } from 'crypto';
-import { Plan, removeSubplanFile, MAX_NESTING_DEPTH, nestingDepthError } from './plan.js';
+import { Plan, removeSubplanFile, subplanFileStillReferenced, MAX_NESTING_DEPTH, nestingDepthError } from './plan.js';
+import { resolve } from 'path';
 import { getLogger } from './logger.js';
 
 // Типы статусов (JSDoc)
@@ -36,6 +37,25 @@ export class PlanStep {
     this.status = data.status;
     this._steps = data.steps || [];
     this.parentPlan = null;
+    // WP-R3a (#13): менеджер-владелец, прокинутый от корня рекурсии
+    // (PlanManager.createPlan/loadPlanByFile → Plan.fromJSON/_deserializeStep
+    // → addStep/addPlan/setPlan). Используется в plan() вместо глобального
+    // singleton — иначе изолированные менеджеры (custom contextsRoot) дублировали
+    // бы cache entries и расщепляли state. null → fallback на getInstance().
+    this._ownerManager = null;
+  }
+
+  /**
+   * @private WP-R3a (#11/D5): список шагов дерева-владельца для scan-ссылок
+   * при удалении shared subplan — поднимаемся по цепочке parentPlan до
+   * ближайшего Plan-корня (покрывает и соседние ветки, не только своё
+   * поддерево). Автономный шаг без родителя — сканируем только себя.
+   */
+  _ownerTreeSteps() {
+    let cur = this;
+    while (cur instanceof PlanStep && cur.parentPlan instanceof PlanStep) cur = cur.parentPlan;
+    if (cur instanceof PlanStep && cur.parentPlan instanceof Plan) return cur.parentPlan.steps;
+    return cur instanceof PlanStep ? cur._steps : [];
   }
 
   /**
@@ -70,8 +90,12 @@ export class PlanStep {
         const found = await plan.findStepById(stepId, _depth + 1);
         if (found) return found;
       } catch (e) {
-        // Шаг не найден в embedded plan — нормальный ход поиска.
-        // WP-E/M7: раньше ошибки глотались молча; логируем на debug-уровне.
+        // WP-R3a (#12): depth-guard (цикл planFile A→B→A) — НЕ «шаг не найден».
+        // Раньше catch глотал nestingDepthError и findStepById возвращал null
+        // для циклических планов, тогда как countSteps/detailed бросают —
+        // молчаливое «not found» маскировало цикл. По маркеру пробрасываем
+        // наверх; «нормальный ход поиска» (отсутствие шага) — остаётся null.
+        if (e && e.isNestingDepthError) throw e;
         getLogger().debug(`[step] Шаг ${stepId} не найден во встроенном подплане ${this.planFile}: ${e.message}`);
       }
     }
@@ -95,6 +119,7 @@ export class PlanStep {
 
     const newStep = new PlanStep({ id: randomUUID(), task, status: 'pending' });
     newStep.parentPlan = this;
+    newStep._ownerManager = this._ownerManager; // WP-R3a (#13)
 
     if (!this._steps) this._steps = [];
     
@@ -116,34 +141,58 @@ export class PlanStep {
    * Удалить шаг по ID из inline steps, рекурсивных подшагов или встроенного подплана.
    * @param {string} stepId - ID шага для удаления
    * @param {number} [_depth] Внутренний счётчик глубины (guard циклов planFile, WP-E/M2).
+   * @param {Array<PlanStep[]>} [_outerScans] Внутреннее (WP-R3a #11/D5): списки шагов
+   *   внешних деревьев для scan-ссылок (прокидываются в рекурсию, чтобы
+   *   embedded-удаление видело shared-ссылки соседей ВНЕШНЕГО дерева).
    * @returns {Promise<boolean>} true если шаг найден и удален, иначе false
    */
-  async removeStep(stepId, _depth = 0) {
+  async removeStep(stepId, _depth = 0, _outerScans = null) {
     if (_depth > MAX_NESTING_DEPTH) throw nestingDepthError(this.planFile || `step ${this.id}`);
     // Сначала проверяем inline steps
     const idx = this._steps.findIndex(s => s.id === stepId);
     if (idx !== -1) {
       const [removed] = this._steps.splice(idx, 1);
       await this.save();
-      // WP-E/M7: сирота подплана — удаляем файл встраиваемого подплана
-      // удалённого шага best-effort после успешного сохранения родителя.
+      // WP-E/M7 + WP-R3a (#11/D5): сирота подплана — файл встраиваемого
+      // подплана удалённого шага удаляется best-effort после успешного
+      // сохранения родителя, но только если ДРУГИЕ шаги дерева-владельца
+      // (или внешние scan-деревья) не ссылаются на тот же файл.
       if (removed && removed.planFile) {
-        await removeSubplanFile(removed.planFile);
+        const resolvedRemoved = resolve(removed.planFile);
+        let stillReferenced = await subplanFileStillReferenced(this._ownerTreeSteps(), resolvedRemoved, _depth + 1);
+        if (!stillReferenced && _outerScans) {
+          for (const list of _outerScans) {
+            if (await subplanFileStillReferenced(list, resolvedRemoved, _depth + 1)) {
+              stillReferenced = true;
+              break;
+            }
+          }
+        }
+        if (stillReferenced) {
+          getLogger().debug(
+            `[step] Файл подплана "${removed.planFile}" НЕ удалён: на него ещё ссылается другой шаг (shared subplan)`
+          );
+        } else {
+          await removeSubplanFile(removed.planFile);
+        }
       }
       return true;
     }
 
     // Рекурсивный поиск в inline подшагах
     for (const step of this._steps) {
-      const removed = await step.removeStep(stepId, _depth + 1);
+      const removed = await step.removeStep(stepId, _depth + 1, _outerScans);
       if (removed) return true;
     }
 
-    // Если есть embedded plan — ищем там
+    // Если есть embedded plan — ищем там. Scan-контекст дополняется деревом
+    // владельца этого шага (WP-R3a #11/D5): удаление внутри подплана должно
+    // видеть shared-ссылки соседних шагов внешнего дерева.
     let plan = await this.plan();
     if (plan) {
+      const scans = [...(_outerScans || []), this._ownerTreeSteps()];
       try {
-        return await plan.removeStep(stepId, _depth + 1);
+        return await plan.removeStep(stepId, _depth + 1, scans);
       } catch (e) {
         // WP-R1c (rerun #10): нормальный ход поиска — только STEP_NOT_FOUND
         // («не здесь, продолжаем обход»). Раньше catch глотал ЛЮБУЮ ошибку в
@@ -179,6 +228,9 @@ export class PlanStep {
   async setPlan(plan) {
     await this.setPlanFile(plan.filePath);
     this._plan = plan;
+    // WP-R3a (#13): перенимаем менеджера-владельца встроенного плана — его
+    // подплановые ссылки должны грузиться тем же менеджером.
+    if (plan && plan._ownerManager) this._ownerManager = plan._ownerManager;
   }
 
   /**
@@ -196,14 +248,21 @@ export class PlanStep {
   async plan() {
     if (!this._plan && this.planFile) {
       try {
+        // WP-R3a (#13): загрузка через менеджер-владельца, прокинутый от корня
+        // рекурсии — изолированные менеджеры (new PlanManager({ contextsRoot }))
+        // больше не дублируют cache entries и не расщепляют state с глобальным
+        // singleton. Singleton — только fallback для шагов без владельца
+        // (например, автономно собранных вручную).
         // Динамический import (а не createRequire/require): при require(ESM)
         // внутри vitest создаётся ВТОРОЙ экземпляр модуля planmanager.js со
-        // своим singleton и пустым кэшем — подплан загружался устаревшим
-        // объектом с диска. Dynamic import использует тот же module graph.
-        // WP-E: берём именованный класс + явный getInstance() вместо
-        // default-экспорта (меньше «магии» на границе модулей).
-        const { PlanManager } = await import('./planmanager.js');
-        this._plan = await PlanManager.getInstance().loadPlanByFile(this.planFile);
+        // своим singleton и пустым кэшем — dynamic import использует тот же
+        // module graph (WP-E).
+        if (this._ownerManager) {
+          this._plan = await this._ownerManager.loadPlanByFile(this.planFile);
+        } else {
+          const { PlanManager } = await import('./planmanager.js');
+          this._plan = await PlanManager.getInstance().loadPlanByFile(this.planFile);
+        }
       } catch (e) {
         getLogger().error(`[step] Ошибка загрузки встроенного подплана для шага ${this.id} (${this.planFile}):`, e);
       }

@@ -8,6 +8,8 @@
  * - M4: ключ кэша ctxId+planId + mtime-проверка устаревания (lost update);
  * - M6: поле version в JSON + миграция v0→v1 при загрузке;
  * - M7: удаление шага с planFile убирает файл подплана-сироты;
+ *   WP-R3a (#11/D5): shared subplan (два шага на один файл) — файл цел,
+ *   пока есть живая ссылка (покрыто в r3a.test.js);
  * - M7/M8: getInstance(options) после создания — предупреждение; mutex
  *   timeout не пускает следующего ждавшего внутрь работающего держателя.
  *
@@ -86,7 +88,7 @@ describe('M2: guard циклов planFile A→B→A', () => {
     steps: [{ id: `${id}-s1`, task: 'x', status: 'pending', planFile }]
   });
 
-  it('countSteps/detailed бросают явную ошибку; findStepById — null без stack overflow', async () => {
+  it('countSteps/detailed/findStepById бросают явную ошибку при цикле A→B→A', async () => {
     const cycDir = join(rootDir, 'cycle');
     await mkdir(cycDir, { recursive: true });
     const aPath = join(cycDir, 'a.json');
@@ -102,9 +104,13 @@ describe('M2: guard циклов planFile A→B→A', () => {
     await expect(pa.countSteps()).rejects.toThrow(/вложенност|цикл/);
     await expect(pa.detailed()).rejects.toThrow(/вложенност|цикл/);
 
-    // findStepById: guard проглатывается catch на уровне шага (debug-лог) —
-    // результат «не найден», но БЕЗ stack overflow
-    await expect(pa.findStepById('missing-id')).resolves.toBeNull();
+    // WP-R3a (#12): findStepById больше НЕ глотает depth-guard в «не найден» —
+    // пробрасывает nestingDepthError (маркер isNestingDepthError) наверх,
+    // консистентно с countSteps/detailed; БЕЗ stack overflow.
+    const cycleErr = await pa.findStepById('missing-id').catch(e => e);
+    expect(cycleErr).toBeInstanceOf(Error);
+    expect(/вложенност|цикл/.test(cycleErr.message)).toBe(true);
+    expect(cycleErr.isNestingDepthError).toBe(true);
   });
 });
 

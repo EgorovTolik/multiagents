@@ -17,6 +17,16 @@ import { getLogger } from './logger.js';
 const ROOT_DIR = resolve(process.cwd(), '..');
 
 /**
+ * WP-R3a (#30): явный КОРОТКИЙ тайм-аут захвата лока на пути восстановления
+ * из бэкапа. Если живой writer держит лок — recovery не блокируется на
+ * default 5с и не бросает исключение: данные бэкапа уже в памяти и отдаются
+ * (read-only phụcание безопаснее исключения), файл восстанавливается при
+ * следующем успешном захвате лока. Минимум с env PLAN_MANAGER_LOCK_TIMEOUT_MS,
+ * потолок — это значение.
+ */
+const RESTORE_LOCK_TIMEOUT_MS = 2000;
+
+/**
  * WP-9: разрешение contextsRoot по приоритету:
  * 1. явная опция contextsRoot;
  * 2. env PLAN_MANAGER_CONTEXTS_ROOT;
@@ -140,6 +150,12 @@ export class PlanManager {
     }
   }
 
+  /** @private Сравнение снапшота кэша со свежими stat-данными файла. */
+  _snapshotMismatch(snapshot, cur) {
+    if (!cur) return true; // файл исчез — кэш призрачный
+    return cur.mtimeMs !== snapshot.mtimeMs || cur.size !== snapshot.size;
+  }
+
   /**
    * @private WP-E/M4: устарел ли кэшированный план? Файл изменён/исчез после
    * загрузки (другой процесс) → перечитать с диска, иначе следующее save()
@@ -150,8 +166,25 @@ export class PlanManager {
   async _isCacheStale(plan) {
     if (!plan || !plan.filePath || !plan._diskSnapshot) return false;
     const cur = await this._statSnapshot(plan.filePath);
-    if (!cur) return true; // файл исчез — кэш призрачный
-    return cur.mtimeMs !== plan._diskSnapshot.mtimeMs || cur.size !== plan._diskSnapshot.size;
+    return this._snapshotMismatch(plan._diskSnapshot, cur);
+  }
+
+  /**
+   * @private WP-R3a (#31): синхронный аналог _isCacheStale для getCachedPlan —
+   * getter остаётся синхронным (callers сервера/тестов не ждут Promise),
+   * стат — один statSync (микросекунды). Логика сравнения — общая с
+   * _isCacheStale (_snapshotMismatch).
+   */
+  _isCacheStaleSync(plan) {
+    if (!plan || !plan.filePath || !plan._diskSnapshot) return false;
+    let cur = null;
+    try {
+      const st = fs.statSync(plan.filePath);
+      cur = { mtimeMs: st.mtimeMs, size: st.size };
+    } catch {
+      cur = null; // файл исчез/не читается — кэш призрачный
+    }
+    return this._snapshotMismatch(plan._diskSnapshot, cur);
   }
 
   /**
@@ -233,6 +266,10 @@ export class PlanManager {
 
     // Сохраняем на диск (внутри save() будет свой мютекс)
     await plan.save();
+
+    // WP-R3a (#13): менеджер-владелец — все шаги/подпланы этого плана будут
+    // грузиться через НАС, а не через глобальный singleton.
+    plan._ownerManager = this;
 
     // Кешируем в памяти: ключ ctxId+planId + снапшот файла для mtime-проверки
     plan._diskSnapshot = await this._statSnapshot(filePath);
@@ -331,15 +368,36 @@ export class PlanManager {
    * @param {string} planId - ID плана
    * @param {string} [ctxId] - Если задан — точный ключ ctxId+planId; без него
    *   legacy-поведение: поиск по planId во всех контекстах (первый найденный).
+   * WP-R3a (#31): staleness-check как у loadPlan — если файл изменён/исчез
+   * externally, запись выбрасывается и возвращается null (а не possibly-stale
+   * объект). Отличие от loadPlan: getter НЕ перечитывает с диска (синхронный
+   * контракт) — фактический re-read делает вызывающий через loadPlan/
+   * loadPlanByFile.
    * @returns {Plan|null}
    */
   getCachedPlan(planId, ctxId) {
-    if (ctxId) return this._plans.get(this._cacheKey(ctxId, planId)) || null;
+    if (ctxId) {
+      const key = this._cacheKey(ctxId, planId);
+      const plan = this._plans.get(key);
+      if (!plan) return null;
+      if (this._isCacheStaleSync(plan)) {
+        getLogger().warn(`[planmanager] Кэш плана ${key} устарел (файл изменён externally) — getCachedPlan отдаёт null; перечитайте через loadPlan`);
+        this._forget(key, plan.id);
+        return null;
+      }
+      return plan;
+    }
     const keys = this._byPlanId.get(planId);
     if (!keys) return null;
     for (const k of keys) {
       const p = this._plans.get(k);
-      if (p) return p;
+      if (!p) continue;
+      if (this._isCacheStaleSync(p)) {
+        getLogger().warn(`[planmanager] Кэш плана ${k} устарел (файл изменён externally) — getCachedPlan пропускает запись`);
+        this._forget(k, p.id);
+        continue;
+      }
+      return p;
     }
     return null;
   }
@@ -436,24 +494,34 @@ export class PlanManager {
       // Пытаемся загрузить резервную копию
       const backupFilePath = `${filePath}.prev`;
       if (fs.existsSync(backupFilePath)) {
+        // WP-R3a (#30): бэкап читаем ОДИН раз в память — контент нужен и для
+        // разбора данных, и для восстановления файла (раньше читался дважды:
+        // parse + writeFile).
+        let backupContent;
         let backupData;
         try {
-          const backupContent = await readFile(backupFilePath, 'utf-8');
+          backupContent = await readFile(backupFilePath, 'utf-8');
           backupData = JSON.parse(backupContent);
         } catch (backupError) {
           throw new Error(
             `Failed to parse plan file and its backup (${backupError.message}): ${parseError.message}`
           );
         }
-        getLogger().warn(`[planmanager] Файл плана ${filePath} повреждён — восстанавливаю из ${backupFilePath}`);
-        // Восстановление основного файла из бэкапа: под file-lock'ом (иначе
-        // гонка с писателями), temp + fsync до rename (durability), temp
-        // убирается в finally при любой ошибке.
+        getLogger().warn(`[planmanager] Файл плана ${filePath} повреждён — phụcание данных из ${backupFilePath}`);
+        // WP-R3a (#30): восстановление основного файла — best-effort под
+        // file-lock'ом с явным коротким тайм-аутом (RESTORE_LOCK_TIMEOUT_MS).
+        // Если живой writer держит лок — recovery НЕ бросает исключение и не
+        // ждёт default 5с: данные бэкапа уже в памяти и отдаются (read-only
+        // phụcание безопаснее исключения), .prev сохраняется для повторной
+        // попытки восстановления (удаляем только при успешной записи).
         const lockPath = `${filePath}.lock`;
-        const token = await acquireFileLock(lockPath, lockTimeoutMs(), lockStaleMs());
+        const restoreTimeout = Math.min(lockTimeoutMs(), RESTORE_LOCK_TIMEOUT_MS);
         const restoreTmp = `${filePath}.tmp-${Date.now()}-${process.pid}-${randomUUID().slice(0, 8)}`;
+        let token = null;
+        let restored = false;
         try {
-          await writeFile(restoreTmp, await readFile(backupFilePath, 'utf-8'), 'utf-8');
+          token = await acquireFileLock(lockPath, restoreTimeout, lockStaleMs());
+          await writeFile(restoreTmp, backupContent, 'utf-8');
           const fh = await open(restoreTmp, 'r+');
           try {
             await fh.sync();
@@ -461,11 +529,22 @@ export class PlanManager {
             await fh.close();
           }
           await rename(restoreTmp, filePath);
+          restored = true;
+        } catch (restoreErr) {
+          getLogger().warn(
+            `[planmanager] Восстановление плана ${filePath} из бэкапа пропущено (${restoreErr.message}) — данные отдаются из бэкапа без записи на диск`
+          );
         } finally {
-          await unlink(restoreTmp, { force: true }).catch(() => {});
-          await releaseFileLock(lockPath, token);
+          // Tmp-файл и лок чистим только если захват прошёл (иначе tmp не создавался,
+          // а лок — чужой).
+          if (token !== null) {
+            await unlink(restoreTmp, { force: true }).catch(() => {});
+            await releaseFileLock(lockPath, token);
+          }
         }
-        await unlink(backupFilePath).catch(() => {});
+        if (restored) {
+          await unlink(backupFilePath).catch(() => {});
+        }
         data = backupData;
       } else {
         throw new Error(`Failed to parse plan file (no backup available): ${parseError.message}`);
@@ -473,7 +552,8 @@ export class PlanManager {
     }
 
     // WP-E/M6: точка миграции схемы (v0 без version → v1 и далее).
-    return Plan.fromJSON(migratePlanSchema(data), filePath);
+    // WP-R3a (#13): план и его шаги получают этот менеджер как владельца.
+    return Plan.fromJSON(migratePlanSchema(data), filePath, this);
   }
 
 }
@@ -482,8 +562,10 @@ export class PlanManager {
  * Default-экспорт — singleton, создаваемый при ИМПОРТЕ модуля: ROOT_DIR
  * вычисляется от cwd на момент импорта (WP-E/M7). Для явного управления
  * корнем preferable `new PlanManager({ contextsRoot })` или env
- * PLAN_MANAGER_CONTEXTS_ROOT до первого импорта. Оставлен для совместимости
- * (использовался PlanStep.plan(); теперь перешёл на PlanManager.getInstance()).
+ * PLAN_MANAGER_CONTEXTS_ROOT до первого импорта. Оставлен для совместимости.
+ * WP-R3a (#13): PlanStep.plan() использует singleton ТОЛЬКО как fallback —
+ * шаги с владельцем (прокинутым от корня рекурсии) грузят подпланы через
+ * свой менеджер.
  * @type {PlanManager}
  */
 export default PlanManager.getInstance();

@@ -19,9 +19,14 @@ export const MAX_NESTING_DEPTH = 100;
 
 /** @internal Явная ошибка превышения глубины (возможный цикл planFile). */
 export function nestingDepthError(where) {
-  return new Error(
+  const err = new Error(
     `[plan] Превышен предел вложенности (${MAX_NESTING_DEPTH}) при обходе ${where} — возможен цикл planFile (A→B→A)`
   );
+  // WP-R3a (#12): маркер для отличения depth-guard от «шаг не найден» /
+  // STEP_NOT_FOUND. PlanStep.findStepById ловит ошибки embedded-ветки в catch —
+  // по маркеру пробрасывает глубину наверх, а не превращает цикл в «not found».
+  err.isNestingDepthError = true;
+  return err;
 }
 
 // WP-E/M6: версия схемы JSON-плана. Точка миграции — migratePlanSchema()
@@ -158,6 +163,15 @@ export async function acquireFileLock(lockPath, timeoutMs, staleAfterMs) {
  * ещё наш. Если лок «протух» и был отобран другим процессом (перезаписан его
  * токеном), чужой свежий лок трогать нельзя — иначе два писателя окажутся
  * внутри одного лока.
+ *
+ * WP-R3a (#29) — осознанно принятый TOCTOU-risk: последовательность
+ * read → compare → unlink не атомарна; между успешным compare и unlink чужой
+ * процесс теоретически мог отобрать лок как stale и записать свой токен —
+ * тогда мы удалим его свежий лок. Окно сужено до сравнения+unlink (микросекунды,
+ * без IO-ожиданий между ними), а полноценная защита требует compare-and-unlink
+ * на уровне ФС (такого примитива в userspace нет). Риск принят: цена — редкий
+ * ложный release чужого лока при совпадении таймингов stale-отбора; альтернативы
+ * (fd-based lock, advisory-лок через flock) дороже для single-host сценария.
  * @param {string} lockPath
  * @param {string} [token] Токен, возвращённый acquireFileLock(). Без токена —
  *   только best-effort удаление (старое поведение, для совместимости).
@@ -179,6 +193,8 @@ export async function releaseFileLock(lockPath, token) {
     });
     return;
   }
+  // WP-R3a (#29): compare и unlink идут подряд без промежуточного IO —
+  // остаточное окно минимально (см. TOCTOU-risk в doc-блоке выше).
   if (current.trim() === String(token).trim()) {
     await unlink(lockPath).catch(err => {
       getLogger().warn(`[plan] Не удалось освободить лок "${lockPath}":`, err);
@@ -193,8 +209,15 @@ export async function releaseFileLock(lockPath, token) {
 
 /**
  * @internal Best-effort удаление файла подплана-сироты (WP-E/M7): вызывается
- * после успешного удаления шага с planFile. .lock намеренно не трогаем — им
- * может владеть конкурентный писатель. Ошибки логируются, не бросаются.
+ * после успешного удаления шага с planFile и ТОЛЬКО если на файл нет других
+ * ссылок в дереве (WP-R3a #11/D5 — см. subplanFileStillReferenced).
+ * .lock намеренно не трогаем — им может владеть конкурентный писатель.
+ * Ошибки логируются, не бросаются.
+ *
+ * Долг (accepted leak, rerun #11): planFile'ы inline-ПОДШАГОВ удалённого шага
+ * не чистятся — рекурсивный обход subtree удалённого шага для сборки всех
+ * planFile сознательно не делается (O(subtree) IO-обходов на каждое удаление
+ * ради редкого случая); файлы считаются мусором уровня «подчистить вручную».
  * @param {string} planFile
  */
 export async function removeSubplanFile(planFile) {
@@ -204,6 +227,42 @@ export async function removeSubplanFile(planFile) {
   } catch (err) {
     getLogger().warn(`[plan] Не удалось удалить файл подплана-сироты "${planFile}":`, err);
   }
+}
+
+/**
+ * @internal WP-R3a (#11, решение D5): есть ли в текущем (после splice)
+ * дереве шагов ещё хоть одна ссылка на тот же файл подплана? Сравнение по
+ * resolved-пути. Обход: inline-подшаги рекурсивно + встроенные подпланы
+ * (переиспользуется кэш _plan/менеджера; если подплан не грузится — ветка
+ * считается без ссылок, best-effort). Глубина ограничена MAX_NESTING_DEPTH:
+ * при превышении (цикл planFile) консервативно возвращаем true — лучше
+ * оставить файл-сироту, чем удалить живой.
+ * @param {PlanStep[]} steps
+ * @param {string} resolvedPath resolve() от planFile удаляемого шага
+ * @param {number} [_depth]
+ * @returns {Promise<boolean>}
+ */
+export async function subplanFileStillReferenced(steps, resolvedPath, _depth = 0) {
+  if (_depth > MAX_NESTING_DEPTH) return true; // цикл/глубина — не удаляем (консервативно)
+  for (const step of steps) {
+    if (!step) continue;
+    if (step.planFile && resolve(step.planFile) === resolvedPath) return true;
+    if (Array.isArray(step._steps) && step._steps.length > 0) {
+      if (await subplanFileStillReferenced(step._steps, resolvedPath, _depth + 1)) return true;
+    }
+    if (typeof step.hasPlan === 'function' && step.hasPlan()) {
+      let embedded = null;
+      try {
+        embedded = await step.plan();
+      } catch {
+        embedded = null; // best-effort: ошибка загрузки не блокирует удаление
+      }
+      if (embedded && Array.isArray(embedded.steps)) {
+        if (await subplanFileStillReferenced(embedded.steps, resolvedPath, _depth + 1)) return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -232,6 +291,11 @@ export class Plan {
     this.filePath = data.filePath || null;
     // WP-E/M6: версия схемы JSON (см. PLAN_SCHEMA_VERSION / migratePlanSchema).
     this.version = Number.isInteger(data.version) && data.version > 0 ? data.version : PLAN_SCHEMA_VERSION;
+    // WP-R3a (#13): PlanManager-владелец — прокидывается в шаги и в загрузку
+    // embedded-подпланов, чтобы изолированные менеджеры (new PlanManager({
+    // contextsRoot })) не текли через глобальный singleton. null → fallback
+    // на PlanManager.getInstance() в PlanStep.plan().
+    this._ownerManager = data.ownerManager || null;
     // WP-E/M4: снапшот {mtimeMs, size} файла на момент загрузки — для
     // проверки устаревания кэша в PlanManager (re-read-before-save).
     this._diskSnapshot = null;
@@ -440,10 +504,12 @@ export class Plan {
    * Создать Plan из сырых JSON данных.
    * @param {object} data - Сырые данные плана из файла
    * @param {string} filePath - Путь к файлу плана
+   * @param {object} [ownerManager] - Менеджер-владелец (WP-R3a #13): прокидывается
+   *   во все десериализованные шаги для загрузки их embedded-подпланов.
    * @returns {Plan}
    */
-  static fromJSON(data, filePath) {
-    const plan = new Plan({ ...data, steps: [], filePath });
+  static fromJSON(data, filePath, ownerManager) {
+    const plan = new Plan({ ...data, steps: [], filePath, ownerManager });
     for (const stepData of (data.steps || [])) {
       const step = plan._deserializeStep(stepData);
       // Добавляем шаг напрямую в массив (без создания нового через addStep)
@@ -464,6 +530,9 @@ export class Plan {
   _deserializeStep(data, parent) {
     const { steps: childData, ...rest } = data;
     const step = new PlanStep(rest);
+    // WP-R3a (#13): владелец-менеджер наследуется от плана рекурсивно —
+    // embedded-подпланы любого уровня грузятся тем же менеджером.
+    step._ownerManager = this._ownerManager;
     step._steps = (childData || []).map(s => this._deserializeStep(s, step));
     step.parentPlan = parent !== undefined ? parent : this;
     return step;
@@ -473,6 +542,7 @@ export class Plan {
     return runExclusive(this._lockKey(), async () => {
       const newStep = new PlanStep({ id: randomUUID(), task, status: 'pending' });
       newStep.parentPlan = this;
+      newStep._ownerManager = this._ownerManager; // WP-R3a (#13)
 
       if (index !== undefined && index >= 0 && index <= this.steps.length) {
         this.steps.splice(index, 0, newStep);
@@ -532,6 +602,9 @@ export class Plan {
         planFile: planFile
       });
       newStep._plan = plan; // Кэшируем объект плана
+      // WP-R3a (#13): владелец для последующей загрузки подплана — менеджер
+      // самого подплана (если есть), иначе наш.
+      newStep._ownerManager = (plan && plan._ownerManager) || this._ownerManager;
 
       if (index !== undefined && index >= 0 && index <= this.steps.length) {
         this.steps.splice(index, 0, newStep);
@@ -601,6 +674,10 @@ export class Plan {
    * Удалить шаг и все его подзадачи.
    * @param {string} stepId - ID шага
    * @param {number} [_depth] Внутренний счётчик глубины (guard циклов planFile).
+   * @param {Array<PlanStep[]>} [_outerScans] Внутреннее (WP-R3a #11/D5): списки
+   *   шагов ВНЕШНИХ деревьев для scan-ссылок при удалении шага с planFile —
+   *   прокидываются PlanStep.removeStep при рекурсии во встроенный подплан,
+   *   чтобы shared-ссылка соседа ВНЕШНЕГО дерева берегла файл подплана.
    * @returns {Promise<boolean>} true при успехе — direct-hit ИЛИ «удалено из
    *   подшагов/встроенного подплана». WP-R1c (регрессия WP-E): раньше оба пути
    *   делали `return;` → undefined, и цикл поиска по sub-шагам считал любое
@@ -609,25 +686,36 @@ export class Plan {
    *   STEP_NOT_FOUND (сохраняющееся поведение); прочие ошибки (save/IO,
    *   nestingDepthError) пробрасываются наверх без маскировки.
    */
-  async removeStep(stepId, _depth = 0) {
+  async removeStep(stepId, _depth = 0, _outerScans = null) {
     if (_depth > MAX_NESTING_DEPTH) throw nestingDepthError(this.filePath || `plan ${this.id}`);
     return runExclusive(this._lockKey(), async () => {
       const idx = this.steps.findIndex(s => s.id === stepId);
       if (idx !== -1) {
         const [removed] = this.steps.splice(idx, 1);
         await this.save();
-        // WP-E/M7: сирота подплана — файл встраиваемого подплана удалённого
-        // шага больше никому не нужен; удаляем best-effort ПОСЛЕ успешного
-        // сохранения родителя (при ошибке save шаг останется и на диске).
+        // WP-E/M7 + WP-R3a (#11/D5): сирота подплана — файл встраиваемого
+        // подплана удалённого шага удаляется best-effort ПОСЛЕ успешного
+        // сохранения родителя, но только если ДРУГИЕ шаги дерева (после
+        // splice) и внешние scan-деревья не ссылаются на тот же файл
+        // (resolved-path сравнение, O(steps)). Иначе shared-subplan оставлял
+        // бы битую ссылку у соседа.
         if (removed && removed.planFile) {
-          await removeSubplanFile(removed.planFile);
+          const resolvedRemoved = resolve(removed.planFile);
+          const stillReferenced = await this._subplanStillReferenced(resolvedRemoved, _depth, _outerScans);
+          if (stillReferenced) {
+            getLogger().debug(
+              `[plan] Файл подплана "${removed.planFile}" НЕ удалён: на него ещё ссылается другой шаг (shared subplan)`
+            );
+          } else {
+            await removeSubplanFile(removed.planFile);
+          }
         }
         return true;
       }
 
       // Поиск в подшагах всех шагов
       for (const step of this.steps) {
-        const removed = await step.removeStep(stepId, _depth + 1);
+        const removed = await step.removeStep(stepId, _depth + 1, _outerScans);
         if (removed) {
           return true;
         }
@@ -635,6 +723,23 @@ export class Plan {
 
       throw new Error(`STEP_NOT_FOUND: ${stepId}`);
     });
+  }
+
+  /**
+   * @private WP-R3a (#11/D5): есть ли ссылка на файл подплана в ТЕКУЩЕМ дереве
+   * этого плана ИЛИ во внешнем scan-деревьях (_outerScans от PlanStep.removeStep,
+   * когда мы рекурсивно внутри embedded-подплана)?
+   * @param {string} resolvedPath
+   * @param {number} _depth
+   * @param {Array<PlanStep[]>} _outerScans
+   * @returns {Promise<boolean>}
+   */
+  async _subplanStillReferenced(resolvedPath, _depth, _outerScans) {
+    if (await subplanFileStillReferenced(this.steps, resolvedPath, _depth + 1)) return true;
+    for (const list of _outerScans || []) {
+      if (await subplanFileStillReferenced(list, resolvedPath, _depth + 1)) return true;
+    }
+    return false;
   }
 
   /**
