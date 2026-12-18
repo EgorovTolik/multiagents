@@ -119,11 +119,11 @@ jobs:
           tar -xzf gitleaks.tar.gz -C /tmp gitleaks
           sudo install /tmp/gitleaks /usr/local/bin/gitleaks
           gitleaks version
-      # Бейзлайн истории: с коммита 8b88bba ("chore: untrack root config.json") —
-      # до него корневой config.json с живыми ключами лежал в трекинге (rotация —
-      # долг Wave 0, см. todo/re-review-fixes-plan.md); от этой точки скан зелёный
-      # и дальше ловит любые новые коммиты с секретами ЖЁСТКО (exit-code 1).
-      # Локальный pre-commit хук остаётся fail-open без бинаря (см. .githooks/) —
-      # паритет обеспечивает именно этот job.
+      # Полный скан всей истории (без диапазона): после orphan-пересборки история
+      # master начинается с 75ccfa4 «Initial commit» и проверена gitleaks'ом
+      # целиком (0 findings); старые ключевые коммиты (8b88bba и древовидная
+      # история) в неё не входят. Ремот goodline удалён — единственная
+      # поверхность exposure была там. Локальный pre-commit хук остаётся
+      # fail-open без бинаря (см. .githooks/) — паритет обеспечивает этот job.
       - name: Detect secrets
-        run: gitleaks detect --source . --config .gitleaks.toml --log-opts "8b88bba..HEAD" --redact --exit-code 1
+        run: gitleaks detect --source . --config .gitleaks.toml --redact --exit-code 1

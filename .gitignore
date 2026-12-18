@@ -8,6 +8,8 @@ shared/
 flow-ai/
 flow-mistakes/
 docs/
+# Исключение: публичный API-гайд для сторонних клиентов — версионируется
+!docs/mobile-api-guide.md
 todo-work/
 .pi/
 *.log
