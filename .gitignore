@@ -7,8 +7,10 @@ archives/
 shared/
 flow-ai/
 flow-mistakes/
-docs/
-# Исключение: публичный API-гайд для сторонних клиентов — версионируется
+# docs/* (а не docs/) — иначе git не заходит в директорию и negation ниже
+# не срабатывает (проверено: check-ignore всё равно возвращал 0).
+# Исключение: публичный API-гайд для сторонних клиентов — версионируется.
+docs/*
 !docs/mobile-api-guide.md
 todo-work/
 .pi/
